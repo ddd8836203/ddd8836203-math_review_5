@@ -101,6 +101,13 @@
     return fmt(opt.replace(/^(?:[A-D]\.|\([1-4A-D]\)|[①-④])\s*/i, ''));
   }
 
+  function stripLeadingQuestionNumber(text) {
+    if (typeof window !== 'undefined' && window.PrintQRCore && typeof window.PrintQRCore.stripLeadingQuestionNumber === 'function') {
+      return window.PrintQRCore.stripLeadingQuestionNumber(text);
+    }
+    return String(text == null ? '' : text).replace(/^\s*\d+[.．]\s+/, '');
+  }
+
   function getDifficultyBand(q) {
     const lv = Number((q && (q.level || q.stars)) || 1);
     if (lv <= 3) return 'basic';
@@ -263,8 +270,9 @@
     const difficulty = Number((q && q.difficulty) || 2);
     const band = getDifficultyBand(q);
 
-    const questionHtml = renderTextSafe(q && q.question, is4D, km, fmt);
-    const questionPlain = String((q && q.question) || '').replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '');
+    const cleanQuestion = stripLeadingQuestionNumber(q && q.question);
+    const questionHtml = renderTextSafe(cleanQuestion, is4D, km, fmt);
+    const questionPlain = cleanQuestion.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '');
 
     // 題幹插圖：舊題 q.svg 屬於題意幾何圖（作答前就顯示）；4D figure 屬詳解輔助線段圖（於詳解 D4 / bar step 顯示）
     const stemFigureHtml = (q && q.svg) ? String(q.svg) : '';
@@ -453,10 +461,20 @@
     const f = filter || {};
     let list = Array.isArray(questionBank) ? [...questionBank] : [];
 
-    // Custom explicit ID list (e.g. from QR code or retry single error question)
+    // Custom explicit ID list (e.g. from QR code or retry single error question) — preserve exact requested order
     if (Array.isArray(f.explicitIds) && f.explicitIds.length > 0) {
-      const idSet = new Set(f.explicitIds);
-      return list.filter(q => idSet.has(q.id));
+      const byId = new Map(list.map(q => [q.id, q]));
+      const seen = new Set();
+      const ordered = [];
+      for (const id of f.explicitIds) {
+        if (seen.has(id)) continue;
+        const item = byId.get(id);
+        if (item) {
+          seen.add(id);
+          ordered.push(item);
+        }
+      }
+      return ordered;
     }
 
     // Layer 1: Unit / Error Book
@@ -1452,4 +1470,4 @@
   } else {
     root.MathArena = api;
   }
-})(typeof globalThis !== 'undefined' ? globalThis : window);
+})(typeof window !== 'undefined' ? window : globalThis);

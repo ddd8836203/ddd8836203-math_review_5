@@ -104,7 +104,8 @@
       workSize: 'md', // 'sm' | 'md' | 'lg'
       printMode: 'student', // 'student' | 'teacher'
       includeInsight: false,
-      batches: ['課本原型題', '奧數天梯', '段考真題'],
+      batch: 'ALL', // 'ALL' | '課本原型題' | '奧數天梯' | '純腦力體操' | '段考真題'
+      band: 'ALL', // 'ALL' | 'basic' | 'standard' | 'challenge'
     },
     printSelectionIds: null, // 保存當前預覽卷題目順序，切換學生卷／家長詳解卷時保持同一份題目
   };
@@ -2319,6 +2320,8 @@
     if (printErrorsBtn) {
       printErrorsBtn.addEventListener('click', () => {
         state.printConfig.unitIds = ['ERROR_BOOK'];
+        state.printConfig.batch = 'ALL';
+        state.printConfig.band = 'ALL';
         state.printConfig.count = Math.max(1, state.errorBook.length);
         renderPrintSetupView();
       });
@@ -2342,27 +2345,64 @@
     });
   }
 
-  // 取得當前 A4 出卷設定下符合所有條件（單元/錯題本 + 題型分類）的可用題目池
-  function getPrintPool() {
+  const PRINT_BATCH_DEFS = [
+    { id: 'ALL', label: '全部題型' },
+    { id: '課本原型題', label: '📖 課本原型' },
+    { id: '奧數天梯', label: '🪜 奧數天梯' },
+    { id: '純腦力體操', label: '🧠 腦力體操' },
+    { id: '段考真題', label: '🏆 段考真題' },
+  ];
+
+  const PRINT_BAND_DEFS = [
+    { id: 'ALL', label: '全部難度' },
+    { id: 'basic', label: '★ 基礎 (L1~L3)' },
+    { id: 'standard', label: '★★ 標準 (L4~L6)' },
+    { id: 'challenge', label: '★★★ 挑戰 (L7~L10)' },
+  ];
+
+  function getPrintBand(q) {
+    if (window.MathArena && typeof window.MathArena.getDifficultyBand === 'function') {
+      return window.MathArena.getDifficultyBand(q);
+    }
+    const lv = Number((q && (q.level || q.stars)) || 1);
+    if (lv <= 3) return 'basic';
+    if (lv <= 6) return 'standard';
+    return 'challenge';
+  }
+
+  // 計算當前 A4 出卷設定下的 3 層級聯題數與可用題目池（單元/錯題本 -> 題型 -> 難度）
+  function getPrintCascadeData() {
     const hasErrorBook = state.printConfig.unitIds.includes('ERROR_BOOK');
     const normalUnitIds = state.printConfig.unitIds.filter(id => id !== 'ERROR_BOOK');
     const matchAnyUnit = (q) => normalUnitIds.some(uId => (window.MathArena && window.MathArena.matchesUnitFilter)
       ? window.MathArena.matchesUnitFilter(q, uId)
       : q.unitId === uId);
-    let pool = [];
+
+    let basePool = [];
     if (hasErrorBook) {
       const errPool = QUESTION_BANK.filter(q => state.errorBook.includes(q.id));
-      pool = (normalUnitIds.length > 0) ? errPool.filter(matchAnyUnit) : errPool;
+      basePool = (normalUnitIds.length > 0) ? errPool.filter(matchAnyUnit) : errPool;
     } else {
-      pool = QUESTION_BANK.filter(matchAnyUnit);
+      basePool = QUESTION_BANK.filter(matchAnyUnit);
     }
 
-    const pBatches = state.printConfig.batches || ['課本原型題', '奧數天梯', '段考真題'];
-    let filteredPool = pool.filter(q => pBatches.includes(q.batch || '課本原型題'));
-    if (filteredPool.length === 0 && pool.length > 0) {
-      filteredPool = pool;
-    }
-    return filteredPool;
+    const cascade = window.PrintQRCore.computeCascadeCounts({
+      basePool,
+      batchDefs: PRINT_BATCH_DEFS,
+      bandDefs: PRINT_BAND_DEFS,
+      activeBatch: state.printConfig.batch || 'ALL',
+      activeBand: state.printConfig.band || 'ALL',
+      getBatch: q => (q && q.batch) || '課本原型題',
+      getBand: getPrintBand,
+    });
+    state.printConfig.batch = cascade.activeBatch;
+    state.printConfig.band = cascade.activeBand;
+    return cascade;
+  }
+
+  // 取得當前 A4 出卷設定下符合所有條件（單元/錯題本 + 題型 + 難度）的可用題目池
+  function getPrintPool() {
+    return getPrintCascadeData().pool;
   }
 
   // -------------------------------------------------------
@@ -2393,12 +2433,8 @@
       `;
     }).join('');
 
-    const printBatches = state.printConfig.batches || ['課本原型題', '奧數天梯', '段考真題'];
-    const isPaperOnly = printBatches.includes('課本原型題') && printBatches.includes('奧數天梯') && !printBatches.includes('純腦力體操');
-    const isMentalOnly = printBatches.length === 1 && printBatches[0] === '純腦力體操';
-    const isAllBatch = printBatches.includes('純腦力體操') && printBatches.includes('課本原型題');
-
-    const initialPool = getPrintPool();
+    const cascade = getPrintCascadeData();
+    const initialPool = cascade.pool;
     const totalAvail = initialPool.length;
     const sliderMax = Math.max(30, totalAvail);
     if (!state.printConfig.count || state.printConfig.count < 1) {
@@ -2407,24 +2443,39 @@
       state.printConfig.count = sliderMax;
     }
 
+    const batchChipsHtml = PRINT_BATCH_DEFS.map(b => {
+      const cnt = cascade.batchCounts[b.id] || 0;
+      const isOn = (state.printConfig.batch || 'ALL') === b.id;
+      const disabled = b.id !== 'ALL' && cnt === 0 ? 'disabled' : '';
+      return `<button type="button" class="chip ${isOn ? 'on' : ''}" data-print-batch="${b.id}" ${disabled}>${b.label} <small>(${cnt})</small></button>`;
+    }).join('');
+
+    const bandChipsHtml = PRINT_BAND_DEFS.map(bd => {
+      const cnt = cascade.bandCounts[bd.id] || 0;
+      const isOn = (state.printConfig.band || 'ALL') === bd.id;
+      const disabled = bd.id !== 'ALL' && cnt === 0 ? 'disabled' : '';
+      return `<button type="button" class="chip ${isOn ? 'on' : ''}" data-print-band="${bd.id}" ${disabled}>${bd.label} <small>(${cnt})</small></button>`;
+    }).join('');
+
     const app = document.getElementById('app');
     app.innerHTML = `
       <div class="view print-setup">
         <aside class="glass setup-panel no-print">
           <h3>🖨️ A4 考卷設定</h3>
-          
+
           <div class="field">
-            <label>選擇出題單元：</label>
+            <label>1. 選擇出題單元：</label>
             <div class="check-list">${unitChecksHtml}</div>
           </div>
 
           <div class="field">
-            <label>考卷題型分類：</label>
-            <div class="seg" style="display: flex; gap: 6px; flex-wrap: wrap;">
-              <button type="button" class="chip ${isPaperOnly ? 'on' : ''}" data-print-batch-mode="paper">紙筆計算 (課本+奧數)</button>
-              <button type="button" class="chip ${isMentalOnly ? 'on' : ''}" data-print-batch-mode="mental">純腦力選擇卷</button>
-              <button type="button" class="chip ${isAllBatch ? 'on' : ''}" data-print-batch-mode="all">全題型綜合</button>
-            </div>
+            <label>2. 題型分類：</label>
+            <div class="seg" id="print-batch-seg">${batchChipsHtml}</div>
+          </div>
+
+          <div class="field">
+            <label>3. 難度分級：</label>
+            <div class="seg" id="print-band-seg">${bandChipsHtml}</div>
           </div>
 
           <div class="field">
@@ -2476,8 +2527,26 @@
 
     renderPaperSheet();
 
-    const updatePrintSliderUI = () => {
-      const p = getPrintPool();
+    const syncPrintControlsUI = () => {
+      const next = getPrintCascadeData();
+      app.querySelectorAll('[data-print-batch]').forEach(btn => {
+        const bId = btn.getAttribute('data-print-batch');
+        const cnt = next.batchCounts[bId] || 0;
+        btn.classList.toggle('on', state.printConfig.batch === bId);
+        btn.disabled = bId !== 'ALL' && cnt === 0;
+        const sm = btn.querySelector('small');
+        if (sm) sm.textContent = `(${cnt})`;
+      });
+      app.querySelectorAll('[data-print-band]').forEach(btn => {
+        const bdId = btn.getAttribute('data-print-band');
+        const cnt = next.bandCounts[bdId] || 0;
+        btn.classList.toggle('on', state.printConfig.band === bdId);
+        btn.disabled = bdId !== 'ALL' && cnt === 0;
+        const sm = btn.querySelector('small');
+        if (sm) sm.textContent = `(${cnt})`;
+      });
+
+      const p = next.pool;
       const cntEl = document.getElementById('avail-pool-count');
       if (cntEl) cntEl.textContent = p.length;
       const sMax = Math.max(30, p.length);
@@ -2517,24 +2586,25 @@
           showToast('至少勾選一個單元！');
           return;
         }
-        updatePrintSliderUI();
+        syncPrintControlsUI();
         renderPaperSheet(true);
       });
     });
 
-    app.querySelectorAll('[data-print-batch-mode]').forEach(btn => {
+    app.querySelectorAll('[data-print-batch]').forEach(btn => {
       btn.addEventListener('click', () => {
-        const mode = btn.getAttribute('data-print-batch-mode');
-        if (mode === 'paper') {
-          state.printConfig.batches = ['課本原型題', '奧數天梯', '段考真題'];
-        } else if (mode === 'mental') {
-          state.printConfig.batches = ['純腦力體操'];
-        } else {
-          state.printConfig.batches = ['課本原型題', '奧數天梯', '純腦力體操', '段考真題'];
-        }
-        app.querySelectorAll('[data-print-batch-mode]').forEach(b => b.classList.remove('on'));
-        btn.classList.add('on');
-        updatePrintSliderUI();
+        if (btn.disabled) return;
+        state.printConfig.batch = btn.getAttribute('data-print-batch') || 'ALL';
+        syncPrintControlsUI();
+        renderPaperSheet(true);
+      });
+    });
+
+    app.querySelectorAll('[data-print-band]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        state.printConfig.band = btn.getAttribute('data-print-band') || 'ALL';
+        syncPrintControlsUI();
         renderPaperSheet(true);
       });
     });
@@ -2632,10 +2702,14 @@
       state.printSelectionIds = selected.map(q => q.id);
     }
 
-    // 依人員與題目 ID 組裝 QR Code 網址，支援直接在 iPad 掃描時自動切回該人員帳號對答案（錯題卷模式附帶 mode=error_book）
-    const qIds = selected.map(q => q.id).join(',');
-    const modeParam = hasErrorBook ? '&mode=error_book' : '';
-    const checkUrl = `${window.location.origin}${window.location.pathname}?user=${encodeURIComponent(state.currentUser)}${modeParam}&quiz_ids=${encodeURIComponent(qIds)}`;
+    // 依人員與題目 ID 組裝 QR Code 網址，支援直接在 iPad/手機掃描時自動切回該人員帳號對答案（錯題卷模式附帶 mode=error_book，>15題自動壓縮為 q_idx）
+    const checkUrl = window.PrintQRCore.buildPrintQrUrl({
+      defaultPublicUrl: 'https://ddd8836203.github.io/ddd8836203-math_review_5/',
+      user: state.currentUser,
+      mode: hasErrorBook ? 'error_book' : '',
+      selected,
+      bank: QUESTION_BANK,
+    });
     const qrSvg = makeQRCode(checkUrl);
 
     let mainTitle = '';
@@ -2807,30 +2881,24 @@
   // URL 參數深度連結（支援 QR Code 掃描直接切回指定帳號對答案）
   // -------------------------------------------------------
   function checkUrlParams() {
-    const params = new URLSearchParams(window.location.search);
-    const userParam = params.get('user');
-    if (userParam && USERS.some(u => u.id === userParam.toLowerCase())) {
-      switchUser(userParam.toLowerCase(), false);
+    const lMap = (window.MathArena && window.MathArena.buildLegacyIdMap)
+      ? window.MathArena.buildLegacyIdMap(QUESTION_BANK)
+      : {};
+    const resolved = window.PrintQRCore.resolveOrderedItemsFromParams(window.location.search, QUESTION_BANK, { legacyIdMap: lMap });
+    if (resolved.userParam && USERS.some(u => u.id === resolved.userParam.toLowerCase())) {
+      switchUser(resolved.userParam.toLowerCase(), false);
     }
-    const quizIds = params.get('quiz_ids');
-    const modeParam = params.get('mode');
-    if (quizIds) {
-      const lMap = (window.MathArena && window.MathArena.buildLegacyIdMap)
-        ? window.MathArena.buildLegacyIdMap(QUESTION_BANK)
-        : {};
-      const ids = quizIds.split(',').map(id => lMap[id.trim()] || id.trim());
-      const selected = QUESTION_BANK.filter(q => ids.includes(q.id));
-      if (selected.length > 0) {
-        const curU = getCurrentUserObj();
-        const mode = (modeParam === 'error_book') ? 'error_book' : 'mixed';
-        startQuiz(mode, selected[0].unitId, null, selected.map(q => q.id));
-        if (modeParam === 'error_book') {
-          showToast(`已載入【${curU.name}】的 A4 錯題消滅卷！算對自動消滅錯題！`);
-        } else {
-          showToast(`已載入【${curU.name}】的考卷對應題目！`);
-        }
-        return true;
+    const selected = resolved.items;
+    if (selected.length > 0) {
+      const curU = getCurrentUserObj();
+      const mode = (resolved.modeParam === 'error_book') ? 'error_book' : 'mixed';
+      startQuiz(mode, selected[0].unitId, null, selected.map(q => q.id));
+      if (resolved.modeParam === 'error_book') {
+        showToast(`已載入【${curU.name}】的 A4 錯題消滅卷！算對自動消滅錯題！`);
+      } else {
+        showToast(`已載入【${curU.name}】的考卷對應題目！`);
       }
+      return true;
     }
     return false;
   }
