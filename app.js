@@ -30,6 +30,35 @@
     return uId === 'EXAM_MID2';
   }
 
+  const ALL_MATH_BATCHES = ['課本原型題', '奧數天梯', '純腦力體操', '段考真題'];
+  const ALL_MATH_BANDS = ['basic', 'standard', 'challenge'];
+
+  function selectedBatchesToArenaBatch(selBatches) {
+    const valid = Array.isArray(selBatches)
+      ? ALL_MATH_BATCHES.filter(b => selBatches.includes(b))
+      : [];
+    if (valid.length === 0 || valid.length >= ALL_MATH_BATCHES.length) return 'ALL';
+    return valid.length === 1 ? valid[0] : valid;
+  }
+
+  function syncSelectedBatchesFromArena(arenaBatchVal) {
+    const norm = (window.MathArena && window.MathArena.normalizeFilterSelection)
+      ? window.MathArena.normalizeFilterSelection(arenaBatchVal, ALL_MATH_BATCHES)
+      : (Array.isArray(arenaBatchVal) ? arenaBatchVal : [arenaBatchVal || 'ALL']);
+    state.selectedBatches = (norm.length === 0 || norm.includes('ALL'))
+      ? [...ALL_MATH_BATCHES]
+      : [...norm];
+    saveState();
+  }
+
+  function serializeFilterSelection(val, allowedIds) {
+    const norm = (window.MathArena && window.MathArena.normalizeFilterSelection)
+      ? window.MathArena.normalizeFilterSelection(val, allowedIds)
+      : (Array.isArray(val) ? val : [val || 'ALL']);
+    if (norm.length === 0 || norm.includes('ALL')) return 'ALL';
+    return [...norm].sort().join('+');
+  }
+
   function getExamSchoolsForContext(unitId, batch) {
     const allMid2 = getDynamicExamSchoolsMid2();
     if (!unitId || unitId === 'EXAM_MID2' || unitId === 'ALL') return allMid2;
@@ -229,15 +258,11 @@
 
       const sb = localStorage.getItem(getUserStorageKey(STORAGE_KEYS.batches, uid));
       if (sb) {
-        state.selectedBatches = JSON.parse(sb);
-        if (!state.selectedBatches.includes('純腦力體操')) {
-          state.selectedBatches.push('純腦力體操');
-        }
-        if (!state.selectedBatches.includes('段考真題')) {
-          state.selectedBatches.push('段考真題');
-        }
+        const parsed = JSON.parse(sb);
+        const valid = Array.isArray(parsed) ? parsed.filter(b => ALL_MATH_BATCHES.includes(b)) : [];
+        state.selectedBatches = valid.length > 0 ? valid : [...ALL_MATH_BATCHES];
       } else {
-        state.selectedBatches = ['課本原型題', '奧數天梯', '純腦力體操', '段考真題'];
+        state.selectedBatches = [...ALL_MATH_BATCHES];
       }
 
       const arRaw = localStorage.getItem(getUserStorageKey(LOCAL_ARENA_KEYS.rounds, uid));
@@ -1111,6 +1136,7 @@
       btn.addEventListener('click', () => {
         const uId = btn.getAttribute('data-print-unit');
         state.printConfig.unitIds = [uId];
+        state.printConfig.batch = selectedBatchesToArenaBatch(state.selectedBatches);
         renderPrintSetupView();
       });
     });
@@ -1151,7 +1177,9 @@
   // -------------------------------------------------------
   function buildArenaFilterKey(f) {
     const exp = Array.isArray(f.explicitIds) && f.explicitIds.length > 0 ? f.explicitIds.join(',') : '';
-    return [f.unit || 'U05', f.batch || 'ALL', f.school || 'ALL', f.band || 'ALL', f.errorsOnly ? 1 : 0, f.examMode || 'instant', exp].join('|');
+    const batchKey = serializeFilterSelection(f.batch, ALL_MATH_BATCHES);
+    const bandKey = serializeFilterSelection(f.band, ALL_MATH_BANDS);
+    return [f.unit || 'U05', batchKey, f.school || 'ALL', bandKey, f.errorsOnly ? 1 : 0, f.examMode || 'instant', exp].join('|');
   }
 
   function getOrCreateArenaRound(pool, forceRebuildQueue = false) {
@@ -1213,14 +1241,16 @@
       f.school = 'ALL';
     }
 
-    // Cascading guard: if current batch or band became 0 after upstream change, reset cleanly to ALL
+    // Cascading guard: normalize multi-select batches/bands against non-zero upstream counts (never overwrite state.selectedBatches)
     const c1 = MathArena.getCascadeStats(QUESTION_BANK, state, f);
-    if (!f.explicitIds && f.batch !== 'ALL' && (c1.batchCounts[f.batch] || 0) === 0) {
-      f.batch = 'ALL';
+    if (!f.explicitIds) {
+      const normBatch = MathArena.normalizeFilterSelection(f.batch, ALL_MATH_BATCHES, c1.batchCounts);
+      f.batch = normBatch.length === 1 ? normBatch[0] : normBatch;
     }
     const c2 = MathArena.getCascadeStats(QUESTION_BANK, state, f);
-    if (!f.explicitIds && f.band !== 'ALL' && (c2.bandCounts[f.band] || 0) === 0) {
-      f.band = 'ALL';
+    if (!f.explicitIds) {
+      const normBand = MathArena.normalizeFilterSelection(f.band, ALL_MATH_BANDS, c2.bandCounts);
+      f.band = normBand.length === 1 ? normBand[0] : normBand;
     }
 
     const rawPool = MathArena.filterArenaPool(QUESTION_BANK, state, f);
@@ -1286,12 +1316,13 @@
           errorsOnly: false, examMode: state.arenaFilter.examMode || 'instant',
           explicitIds: null, sortOrder: 'default',
         };
-        saveArenaLocalState();
+        state.selectedBatches = [...ALL_MATH_BATCHES];
+        saveState();
         renderArenaView();
       });
     }
 
-    // 3-layer cascading filter pills
+    // 3-layer cascading filter pills (題型與難度支援複選，題型變更同步回首頁)
     app.querySelectorAll('[data-filter-unit]').forEach(btn => {
       btn.addEventListener('click', () => {
         state.arenaFilter.unit = btn.getAttribute('data-filter-unit');
@@ -1305,9 +1336,12 @@
     app.querySelectorAll('[data-filter-batch]').forEach(btn => {
       btn.addEventListener('click', () => {
         if (btn.disabled) return;
-        state.arenaFilter.batch = btn.getAttribute('data-filter-batch');
+        const clickedId = btn.getAttribute('data-filter-batch') || 'ALL';
+        const stats = MathArena.getCascadeStats(QUESTION_BANK, state, state.arenaFilter);
+        const nextList = MathArena.toggleFilterSelection(state.arenaFilter.batch, clickedId, ALL_MATH_BATCHES, stats.batchCounts);
+        state.arenaFilter.batch = nextList.length === 1 ? nextList[0] : nextList;
         state.arenaFilter.explicitIds = null;
-        saveArenaLocalState();
+        syncSelectedBatchesFromArena(state.arenaFilter.batch);
         renderArenaView();
       });
     });
@@ -1325,7 +1359,10 @@
     app.querySelectorAll('[data-filter-band]').forEach(btn => {
       btn.addEventListener('click', () => {
         if (btn.disabled) return;
-        state.arenaFilter.band = btn.getAttribute('data-filter-band');
+        const clickedId = btn.getAttribute('data-filter-band') || 'ALL';
+        const stats = MathArena.getCascadeStats(QUESTION_BANK, state, state.arenaFilter);
+        const nextList = MathArena.toggleFilterSelection(state.arenaFilter.band, clickedId, ALL_MATH_BANDS, stats.bandCounts);
+        state.arenaFilter.band = nextList.length === 1 ? nextList[0] : nextList;
         state.arenaFilter.explicitIds = null;
         saveArenaLocalState();
         renderArenaView();
@@ -1744,8 +1781,7 @@
 
     if (schoolId) state.examSchool = schoolId;
 
-    const batchesSel = state.selectedBatches || [];
-    const singleMental = batchesSel.length === 1 && batchesSel[0] === '純腦力體操';
+    const initialBatch = selectedBatchesToArenaBatch(state.selectedBatches);
 
     if (Array.isArray(explicitIds) && explicitIds.length > 0) {
       state.arenaFilter = {
@@ -1761,7 +1797,7 @@
     } else if (mode === 'unit') {
       state.arenaFilter = {
         unit: unitId || 'EXAM_MID2',
-        batch: singleMental ? '純腦力體操' : 'ALL',
+        batch: initialBatch,
         school: isExamUnitId(unitId) ? (state.examSchool || 'ALL') : 'ALL',
         band: 'ALL',
         errorsOnly: false,
@@ -1769,6 +1805,10 @@
         explicitIds: null,
         sortOrder: 'default',
       };
+      if (initialBatch !== 'ALL' && MathArena.filterArenaPool(QUESTION_BANK, state, state.arenaFilter).length === 0) {
+        state.arenaFilter.batch = 'ALL';
+        showToast('此單元無符合目前所選題型的題目，已暫時顯示全部題型');
+      }
     } else if (mode === 'unit_error') {
       state.arenaFilter = {
         unit: unitId || 'EXAM_MID2',
@@ -2445,16 +2485,16 @@
 
     const batchChipsHtml = PRINT_BATCH_DEFS.map(b => {
       const cnt = cascade.batchCounts[b.id] || 0;
-      const isOn = (state.printConfig.batch || 'ALL') === b.id;
+      const isOn = window.PrintQRCore.isSelectionActive(cascade.activeBatches, b.id);
       const disabled = b.id !== 'ALL' && cnt === 0 ? 'disabled' : '';
-      return `<button type="button" class="chip ${isOn ? 'on' : ''}" data-print-batch="${b.id}" ${disabled}>${b.label} <small>(${cnt})</small></button>`;
+      return `<button type="button" class="chip ${isOn ? 'on' : ''}" data-print-batch="${b.id}" aria-pressed="${isOn ? 'true' : 'false'}" ${disabled}>${b.label} <small>(${cnt})</small></button>`;
     }).join('');
 
     const bandChipsHtml = PRINT_BAND_DEFS.map(bd => {
       const cnt = cascade.bandCounts[bd.id] || 0;
-      const isOn = (state.printConfig.band || 'ALL') === bd.id;
+      const isOn = window.PrintQRCore.isSelectionActive(cascade.activeBands, bd.id);
       const disabled = bd.id !== 'ALL' && cnt === 0 ? 'disabled' : '';
-      return `<button type="button" class="chip ${isOn ? 'on' : ''}" data-print-band="${bd.id}" ${disabled}>${bd.label} <small>(${cnt})</small></button>`;
+      return `<button type="button" class="chip ${isOn ? 'on' : ''}" data-print-band="${bd.id}" aria-pressed="${isOn ? 'true' : 'false'}" ${disabled}>${bd.label} <small>(${cnt})</small></button>`;
     }).join('');
 
     const app = document.getElementById('app');
@@ -2532,7 +2572,9 @@
       app.querySelectorAll('[data-print-batch]').forEach(btn => {
         const bId = btn.getAttribute('data-print-batch');
         const cnt = next.batchCounts[bId] || 0;
-        btn.classList.toggle('on', state.printConfig.batch === bId);
+        const isOn = window.PrintQRCore.isSelectionActive(next.activeBatches, bId);
+        btn.classList.toggle('on', isOn);
+        btn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
         btn.disabled = bId !== 'ALL' && cnt === 0;
         const sm = btn.querySelector('small');
         if (sm) sm.textContent = `(${cnt})`;
@@ -2540,7 +2582,9 @@
       app.querySelectorAll('[data-print-band]').forEach(btn => {
         const bdId = btn.getAttribute('data-print-band');
         const cnt = next.bandCounts[bdId] || 0;
-        btn.classList.toggle('on', state.printConfig.band === bdId);
+        const isOn = window.PrintQRCore.isSelectionActive(next.activeBands, bdId);
+        btn.classList.toggle('on', isOn);
+        btn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
         btn.disabled = bdId !== 'ALL' && cnt === 0;
         const sm = btn.querySelector('small');
         if (sm) sm.textContent = `(${cnt})`;
@@ -2594,7 +2638,15 @@
     app.querySelectorAll('[data-print-batch]').forEach(btn => {
       btn.addEventListener('click', () => {
         if (btn.disabled) return;
-        state.printConfig.batch = btn.getAttribute('data-print-batch') || 'ALL';
+        const clickedId = btn.getAttribute('data-print-batch') || 'ALL';
+        const cur = getPrintCascadeData();
+        const nextList = window.PrintQRCore.toggleMultiSelection(
+          cur.activeBatches,
+          clickedId,
+          PRINT_BATCH_DEFS,
+          cur.batchCounts
+        );
+        state.printConfig.batch = nextList.length === 1 ? nextList[0] : nextList;
         syncPrintControlsUI();
         renderPaperSheet(true);
       });
@@ -2603,7 +2655,15 @@
     app.querySelectorAll('[data-print-band]').forEach(btn => {
       btn.addEventListener('click', () => {
         if (btn.disabled) return;
-        state.printConfig.band = btn.getAttribute('data-print-band') || 'ALL';
+        const clickedId = btn.getAttribute('data-print-band') || 'ALL';
+        const cur = getPrintCascadeData();
+        const nextList = window.PrintQRCore.toggleMultiSelection(
+          cur.activeBands,
+          clickedId,
+          PRINT_BAND_DEFS,
+          cur.bandCounts
+        );
+        state.printConfig.band = nextList.length === 1 ? nextList[0] : nextList;
         syncPrintControlsUI();
         renderPaperSheet(true);
       });
@@ -2982,6 +3042,12 @@
     if (navArenaBtn) {
       navArenaBtn.addEventListener('click', () => {
         state.arenaFilter.explicitIds = null;
+        const syncedBatch = selectedBatchesToArenaBatch(state.selectedBatches);
+        state.arenaFilter.batch = syncedBatch;
+        if (syncedBatch !== 'ALL' && window.MathArena && window.MathArena.filterArenaPool(QUESTION_BANK, state, state.arenaFilter).length === 0) {
+          state.arenaFilter.batch = 'ALL';
+          showToast('目前單元無符合首頁題型的題目，已暫時顯示全部題型');
+        }
         renderArenaView();
       });
     }
