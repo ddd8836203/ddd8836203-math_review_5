@@ -127,6 +127,8 @@
       sortOrder: 'default',
     },
     arenaRounds: {}, // P9: 本機單輪作答暫存（不推雲端，僅保存當輪未完成/批改畫面）
+    arenaSortMode: 'id', // BoardSortCore 熱力題盤排序模式 ('id' | 'net' | 'err')
+    arenaDrawerOpen: false, // 考場熱力題盤抽屜展開狀態
     printConfig: {
       unitIds: ['EXAM_MID2'],
       count: 6,
@@ -278,6 +280,10 @@
       const lbRaw = localStorage.getItem(getUserStorageKey(LOCAL_ARENA_KEYS.legacyBackup, uid));
       state.u05LegacyBackup = lbRaw ? JSON.parse(lbRaw) : null;
       state.legacyMigrationBackup = state.u05LegacyBackup;
+
+      state.arenaSortMode = (window.BoardSortCore && typeof window.BoardSortCore.loadMode === 'function')
+        ? window.BoardSortCore.loadMode('g5_math_board_sort', 'id')
+        : 'id';
 
       // P9/U68: 自動將舊版 u05~u08_* ID 無損轉移至新版 4D ID（冪等，保留 u05LegacyBackup / legacyMigrationBackup）
       if (window.MathArena && window.MathArena.migrateLegacyIdsInState) {
@@ -1209,16 +1215,20 @@
     const poolIds = pool.map(q => q.id);
     const poolSet = new Set(poolIds);
 
+    const curSortMode = state.arenaSortMode || 'id';
     if (!r || forceRebuildQueue) {
       let orderedIds = poolIds;
-      if (f.explicitIds && f.explicitIds.length > 0) {
-        orderedIds = f.explicitIds.filter(id => poolSet.has(id));
-      } else if (f.unit === 'ERROR_BOOK' || f.errorsOnly || isExamUnitId(f.unit)) {
-        orderedIds = (isExamUnitId(f.unit) && f.school && f.school !== 'ALL') ? poolIds : shuffle(poolIds);
+      if (curSortMode === 'id') {
+        if (f.explicitIds && f.explicitIds.length > 0) {
+          orderedIds = f.explicitIds.filter(id => poolSet.has(id));
+        } else if (f.unit === 'ERROR_BOOK' || f.errorsOnly || isExamUnitId(f.unit)) {
+          orderedIds = (isExamUnitId(f.unit) && f.school && f.school !== 'ALL') ? poolIds : shuffle(poolIds);
+        }
       }
       r = {
         roundKey: key,
         queueIds: orderedIds,
+        sortMode: curSortMode,
         cursor: 0,
         answered: {},
         subAnswered: {},
@@ -1233,16 +1243,30 @@
       };
       state.arenaRounds[key] = r;
     } else {
-      // Sync queueIds with current pool (keeping order of remaining items, appending new items cleanly)
-      const kept = (r.queueIds || []).filter(id => poolSet.has(id));
-      const keptSet = new Set(kept);
-      for (const id of poolIds) {
-        if (!keptSet.has(id)) kept.push(id);
+      const prevCurId = (Array.isArray(r.queueIds) && r.queueIds[r.cursor]) ? r.queueIds[r.cursor] : null;
+      const roundMode = r.sortMode || 'id';
+      if (roundMode !== curSortMode) {
+        r.queueIds = [...poolIds];
+        r.sortMode = curSortMode;
+        if (prevCurId) {
+          const foundIdx = r.queueIds.indexOf(prevCurId);
+          r.cursor = foundIdx !== -1 ? foundIdx : 0;
+        } else {
+          r.cursor = 0;
+        }
+      } else {
+        // Sync queueIds with current pool (keeping order of remaining items, appending new items cleanly)
+        const kept = (r.queueIds || []).filter(id => poolSet.has(id));
+        const keptSet = new Set(kept);
+        for (const id of poolIds) {
+          if (!keptSet.has(id)) kept.push(id);
+        }
+        r.queueIds = kept;
+        if (!r.sortMode) r.sortMode = curSortMode;
       }
-      r.queueIds = kept;
       if (!r.subAnswered) r.subAnswered = {};
       if (!r.subExamDrafts) r.subExamDrafts = {};
-      if (r.cursor >= kept.length) r.cursor = Math.max(0, kept.length - 1);
+      if (r.cursor >= r.queueIds.length) r.cursor = Math.max(0, r.queueIds.length - 1);
     }
     return r;
   }
@@ -1282,6 +1306,10 @@
     state.quizIndex = round.cursor || 0;
     state.currentUnitId = (f.unit !== 'ALL' && f.unit !== 'ERROR_BOOK') ? f.unit : (orderedPool[0] ? orderedPool[0].unitId : null);
 
+    const sortToolbarHtml = (window.BoardSortCore && typeof window.BoardSortCore.renderToolbarHtml === 'function')
+      ? window.BoardSortCore.renderToolbarHtml(state.arenaSortMode)
+      : '';
+
     app.innerHTML = MathArena.renderArenaHtml({
       units: UNITS,
       examSchools: validSchools,
@@ -1293,6 +1321,8 @@
       hideCascadeBar: Array.isArray(f.explicitIds) && f.explicitIds.length > 0,
       formatMathForKids,
       kidsMath: window.KidsMath || null,
+      sortToolbarHtml,
+      drawerOpen: !!state.arenaDrawerOpen,
     });
 
     // KaTeX runs smoothly on legacy questions while 4D uses pure KidsMath HTML
@@ -1313,6 +1343,7 @@
     const homeBtn = document.getElementById('btn-arena-home');
     if (homeBtn) {
       homeBtn.addEventListener('click', () => {
+        state.arenaDrawerOpen = false;
         saveArenaLocalState();
         state.view = 'dashboard';
         renderDashboardView();
@@ -1432,10 +1463,13 @@
       });
     }
 
-    // Drawer toggle & quick jump
+    // Drawer toggle & quick jump + BoardSortCore toolbar
     const toggleDrawer = () => {
       const d = document.getElementById('arena-grid-drawer');
-      if (d) d.style.display = d.style.display === 'none' ? 'block' : 'none';
+      if (!d) return;
+      const nextOpen = d.style.display === 'none';
+      d.style.display = nextOpen ? 'block' : 'none';
+      state.arenaDrawerOpen = nextOpen;
     };
     const dt1 = document.getElementById('btn-arena-drawer-toggle');
     const dt2 = document.getElementById('btn-arena-drawer-bottom');
@@ -1444,11 +1478,35 @@
     if (dt2) dt2.addEventListener('click', toggleDrawer);
     if (dt3) dt3.addEventListener('click', toggleDrawer);
 
+    const drawerEl = document.getElementById('arena-grid-drawer');
+    if (drawerEl && window.BoardSortCore && typeof window.BoardSortCore.bindToolbar === 'function') {
+      window.BoardSortCore.bindToolbar(drawerEl, (mode) => {
+        const curQ = pool[round.cursor] || null;
+        const curId = curQ ? curQ.id : null;
+        const nextMode = window.BoardSortCore.saveMode('g5_math_board_sort', mode);
+        state.arenaSortMode = nextMode;
+        const sortedPool = MathArena.filterArenaPool(QUESTION_BANK, state, state.arenaFilter);
+        round.queueIds = sortedPool.map(item => item.id);
+        round.sortMode = nextMode;
+        if (curId) {
+          const newIdx = round.queueIds.indexOf(curId);
+          round.cursor = newIdx !== -1 ? newIdx : 0;
+        } else {
+          round.cursor = 0;
+        }
+        state.arenaDrawerOpen = true;
+        saveArenaLocalState();
+        renderArenaView();
+        showToast(window.BoardSortCore.getModeToast(nextMode));
+      });
+    }
+
     app.querySelectorAll('[data-arena-jump]').forEach(btn => {
       btn.addEventListener('click', () => {
         const idx = parseInt(btn.getAttribute('data-arena-jump'), 10);
         if (!isNaN(idx) && idx >= 0 && idx < pool.length) {
           round.cursor = idx;
+          state.arenaDrawerOpen = false;
           saveArenaLocalState();
           renderArenaView();
         }
@@ -1798,6 +1856,7 @@
     state.quizMode = mode;
     state.currentUnitId = unitId;
     state.sessionAnswers = [];
+    state.arenaDrawerOpen = false;
 
     if (schoolId) state.examSchool = schoolId;
 

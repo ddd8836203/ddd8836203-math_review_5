@@ -495,6 +495,36 @@
    * L2: batch ('ALL' | batchId | batchId[]) ＋ school ('ALL' | schoolName，僅過濾段考題，不誤殺其他複選題型)
    * L3: band ('ALL' | bandId | bandId[])
    */
+  function getBoardSortCore() {
+    if (root && root.BoardSortCore) return root.BoardSortCore;
+    if (typeof BoardSortCore !== 'undefined') return BoardSortCore;
+    return null;
+  }
+
+  function applyArenaSort(pool, stateObj, filter) {
+    if (!Array.isArray(pool)) return [];
+    const f = filter || {};
+    if (f.skipSort) return pool;
+    const bsc = getBoardSortCore();
+    if (!bsc) {
+      return pool.map((item, idx) => (item && typeof item === 'object' ? Object.assign({}, item, { _origNo: idx + 1 }) : item));
+    }
+    const withOrig = (typeof BoardSortCore !== 'undefined')
+      ? BoardSortCore.attachOrigNo(pool, { force: true })
+      : bsc.attachOrigNo(pool, { force: true });
+    const mode = f.sortMode || (stateObj && stateObj.arenaSortMode) || 'id';
+    const sortOpts = {
+      getStats: (item) => ({
+        ok: (stateObj && stateObj.successCounts && stateObj.successCounts[item.id]) || 0,
+        err: (stateObj && stateObj.errorCounts && stateObj.errorCounts[item.id]) || 0,
+        slow: (stateObj && stateObj.slowCounts && stateObj.slowCounts[item.id]) || 0,
+      }),
+    };
+    return (typeof BoardSortCore !== 'undefined')
+      ? BoardSortCore.sortItems(withOrig, mode, sortOpts)
+      : bsc.sortItems(withOrig, mode, sortOpts);
+  }
+
   function filterArenaPool(questionBank, stateObj, filter) {
     const f = filter || {};
     let list = Array.isArray(questionBank) ? [...questionBank] : [];
@@ -512,7 +542,7 @@
           ordered.push(item);
         }
       }
-      return ordered;
+      return applyArenaSort(ordered, stateObj, f);
     }
 
     // Layer 1: Unit / Error Book
@@ -553,7 +583,7 @@
       list.sort((a, b) => ((a.level || a.stars || 1) - (b.level || b.stars || 1)));
     }
 
-    return list;
+    return applyArenaSort(list, stateObj, f);
   }
 
   /**
@@ -565,6 +595,7 @@
       unit: f.unit,
       errorsOnly: f.errorsOnly,
       explicitIds: f.explicitIds,
+      skipSort: true,
     });
 
     const batchCounts = { ALL: l1List.length };
@@ -578,6 +609,7 @@
       batch: f.batch,
       school: f.school,
       explicitIds: f.explicitIds,
+      skipSort: true,
     });
 
     const bandCounts = {
@@ -587,7 +619,8 @@
       challenge: l2List.filter(q => getDifficultyBand(q) === 'challenge').length,
     };
 
-    return { batchCounts, bandCounts, totalMatched: filterArenaPool(questionBank, stateObj, f).length };
+    const totalMatched = filterArenaPool(questionBank, stateObj, Object.assign({}, f, { skipSort: true })).length;
+    return { batchCounts, bandCounts, totalMatched };
   }
 
   function buildHeatDrawerHtml(pool, stateObj, curIdx) {
@@ -607,13 +640,14 @@
         else if (netErr <= -1) heatCls = 'heat-ok-light';
       }
       const isCurrent = i === curIdx ? 'current' : '';
-      let tip = `第 ${i + 1} 題：答對 ${okCnt} 次 · 答錯 ${errCnt} 次`;
+      const origNo = (item && item._origNo !== undefined && item._origNo !== null) ? item._origNo : (i + 1);
+      let tip = `原第 ${origNo} 題（目前第 ${i + 1} 題）：答對 ${okCnt} 次 · 答錯 ${errCnt} 次`;
       if (slowCnt > 0) tip += ` · 想很久 ${slowCnt} 次`;
       return `
         <button type="button" class="drawer-q-btn ${heatCls} ${isCurrent}" data-arena-jump="${i}" title="${escHtml(tip)}">
           ${okCnt > 0 ? `<span class="q-badge-ok">${okCnt}</span>` : ''}
           ${errCnt > 0 ? `<span class="q-badge-bad">${errCnt}</span>` : ''}
-          <span class="q-num-center">${i + 1}</span>
+          <span class="q-num-center">${origNo}</span>
         </button>
       `;
     }).join('');
@@ -792,6 +826,8 @@
       hideCascadeBar,
       formatMathForKids,
       kidsMath,
+      sortToolbarHtml,
+      drawerOpen,
     } = ctx;
 
     const cascade = getCascadeStats(questionBank, state, filter);
@@ -1143,7 +1179,7 @@
 
         ${cascadeBarHtml}
 
-        <div class="quiz-grid-drawer" id="arena-grid-drawer" style="display: none;">
+        <div class="quiz-grid-drawer" id="arena-grid-drawer" style="display: ${drawerOpen ? 'block' : 'none'};">
           <div class="grid-drawer-head">
             <div class="drawer-legend-bar">
               <span class="leg-item"><b class="leg-dot ok"></b> 綠字=答對</span>
@@ -1152,6 +1188,7 @@
             </div>
             <button type="button" class="btn-close-drawer" id="btn-arena-drawer-close">✕</button>
           </div>
+          ${sortToolbarHtml || ''}
           <div class="drawer-q-grid">${buildHeatDrawerHtml(pool, state, curIdx)}</div>
         </div>
 
