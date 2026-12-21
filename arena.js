@@ -501,6 +501,12 @@
     return null;
   }
 
+  function getPrintQRCore() {
+    if (root && root.PrintQRCore) return root.PrintQRCore;
+    if (typeof PrintQRCore !== 'undefined') return PrintQRCore;
+    return null;
+  }
+
   function applyArenaSort(pool, stateObj, filter) {
     if (!Array.isArray(pool)) return [];
     const f = filter || {};
@@ -512,6 +518,9 @@
     const withOrig = (typeof BoardSortCore !== 'undefined')
       ? BoardSortCore.attachOrigNo(pool, { force: true })
       : bsc.attachOrigNo(pool, { force: true });
+    if (f.preserveOrder) {
+      return withOrig;
+    }
     const mode = f.sortMode || (stateObj && stateObj.arenaSortMode) || 'id';
     const sortOpts = {
       getStats: (item) => ({
@@ -579,7 +588,7 @@
     }
 
     // Order
-    if (f.sortOrder === 'ladder') {
+    if (f.sortOrder === 'ladder' && !f.preserveOrder) {
       list.sort((a, b) => ((a.level || a.stars || 1) - (b.level || b.stars || 1)));
     }
 
@@ -1282,6 +1291,64 @@
   }
 
   /**
+   * 依大題題型將出卷題目分群並重新連續編號：
+   * 一、選擇題 (mcq) -> 二、計算與應用題 (calc) -> 三、綜合題組 (group)
+   */
+  function groupQuestionsForPrint(selectedQuestions, opts) {
+    const o = opts || {};
+    const list = Array.isArray(selectedQuestions) ? selectedQuestions : [];
+    const km = o.kidsMath || (typeof root !== 'undefined' && root.KidsMath) || null;
+    const fmt = o.formatMathForKids || defaultFormatMathForKids;
+    const nqMap = new Map();
+    const getNq = (q) => {
+      if (q && nqMap.has(q)) return nqMap.get(q);
+      const nq = normalizeQuestion(q, { kidsMath: km, formatMathForKids: fmt });
+      if (q) nqMap.set(q, nq);
+      return nq;
+    };
+    const sectionDefs = [
+      { id: 'mcq', title: '選擇題', match: (q) => { const nq = getNq(q); return !nq.isGroup && !!nq.hasOptions; } },
+      { id: 'calc', title: '計算與應用題', match: (q) => { const nq = getNq(q); return !nq.isGroup && !nq.hasOptions; } },
+      { id: 'group', title: '綜合題組', match: (q) => { const nq = getNq(q); return !!nq.isGroup; } },
+    ];
+    const pqc = getPrintQRCore();
+    if (pqc && typeof pqc.groupAndOrderForPrint === 'function') {
+      return pqc.groupAndOrderForPrint(list, sectionDefs, o);
+    }
+    const chineseNums = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+    const buckets = sectionDefs.map(def => ({ def, items: [] }));
+    for (const item of list) {
+      for (const b of buckets) {
+        if (b.def.match(item)) {
+          b.items.push(item);
+          break;
+        }
+      }
+    }
+    const ordered = [];
+    const sections = [];
+    let nextNo = Number.isInteger(o.startNo) ? o.startNo : 1;
+    buckets.filter(b => b.items.length > 0).forEach((b, sIdx) => {
+      const startNo = nextNo;
+      const wrappedItems = b.items.map(item => {
+        const qNo = nextNo++;
+        ordered.push(item);
+        return { item, qNo };
+      });
+      sections.push({
+        id: b.def.id,
+        title: b.def.title,
+        chineseNo: sIdx < chineseNums.length ? chineseNums[sIdx] : String(sIdx + 1),
+        items: wrappedItems,
+        startNo,
+        endNo: nextNo - 1,
+        count: wrappedItems.length,
+      });
+    });
+    return { ordered, sections };
+  }
+
+  /**
    * 產生 A4 列印考卷 HTML（支援 'student' 學生空白卷 與 'teacher' 家長詳解卷，完整支援 stemImage 與 group 題組）
    * 學生空白卷嚴格確保零答案與零詳解外洩。
    */
@@ -1296,6 +1363,19 @@
     const km = o.kidsMath || (typeof root !== 'undefined' && root.KidsMath) || null;
     const fmt = o.formatMathForKids || defaultFormatMathForKids;
     const isTeacher = printMode === 'teacher';
+    const pqc = getPrintQRCore();
+
+    const calcOptionCols = (optsList) => {
+      const texts = (Array.isArray(optsList) ? optsList : []).map(opt =>
+        opt && typeof opt === 'object'
+          ? (opt.rawText != null ? opt.rawText : (opt.text != null ? opt.text : (opt.label != null ? opt.label : '')))
+          : String(opt == null ? '' : opt)
+      );
+      if (pqc && typeof pqc.computeOptionColumns === 'function') {
+        return pqc.computeOptionColumns(texts, { compact: false });
+      }
+      return Math.min(2, Math.max(1, texts.length));
+    };
 
     const buildItemTeacherKeyHtml = (item, extraSvg) => {
       const wrongBreakdown = item.is4D && item.distractorAnalysis
@@ -1319,7 +1399,12 @@
       `;
     };
 
-    const questionsHtml = (selectedQuestions || []).map((q, idx) => {
+    const grouped = groupQuestionsForPrint(selectedQuestions || [], {
+      kidsMath: km,
+      formatMathForKids: fmt,
+    });
+
+    const renderQuestionItemHtml = (q, qNo) => {
       const nq = normalizeQuestion(q, { kidsMath: km, formatMathForKids: fmt });
       const workClass = nq.work || workSizeFallback;
       const isSpecificCrop = q.cropImage && !/_p\d+\.png$/i.test(q.cropImage);
@@ -1334,8 +1419,9 @@
           const subImg = sub.stemImage
             ? `<div class="pq-stem-figure"><img src="${escHtml(sub.stemImage)}" alt="小題附圖" class="pq-stem-img"></div>`
             : '';
+          const subCols = sub.hasOptions ? calcOptionCols(sub.options) : 1;
           const subOpts = sub.hasOptions ? `
-            <div class="pq-options">
+            <div class="pq-options cols-${subCols}">
               ${sub.options.map(opt => `<div><b>(${opt.key})</b> ${opt.html}</div>`).join('')}
             </div>
           ` : '';
@@ -1351,9 +1437,9 @@
         }).join('');
 
         return `
-          <div class="pq pq-group ${isTeacher ? 'pq-teacher-item' : ''}" data-qid="${escHtml(nq.id)}">
+          <div class="pq pq-group ${isTeacher ? 'pq-teacher-item' : ''}" data-qid="${escHtml(nq.id)}" data-print-qno="${qNo}">
             <div class="pq-title">
-              <span class="pq-no">${idx + 1}.</span>
+              <span class="pq-no">${qNo}.</span>
               <div style="flex: 1">${nq.questionHtml}</div>
             </div>
             ${figHtml}
@@ -1365,8 +1451,9 @@
         `;
       }
 
+      const optCols = nq.hasOptions ? calcOptionCols(nq.options) : 1;
       const optionsHtml = nq.hasOptions ? `
-        <div class="pq-options">
+        <div class="pq-options cols-${optCols}">
           ${nq.options.map(opt => `<div><b>(${opt.key})</b> ${opt.html}</div>`).join('')}
         </div>
       ` : '';
@@ -1374,15 +1461,25 @@
       const teacherKeyHtml = isTeacher ? buildItemTeacherKeyHtml(nq, nq.figureSvg) : '';
 
       return `
-        <div class="pq ${isTeacher ? 'pq-teacher-item' : ''}" data-qid="${escHtml(nq.id)}">
+        <div class="pq ${isTeacher ? 'pq-teacher-item' : ''}" data-qid="${escHtml(nq.id)}" data-print-qno="${qNo}">
           <div class="pq-title">
-            <span class="pq-no">${idx + 1}.</span>
+            <span class="pq-no">${qNo}.</span>
             <div style="flex: 1">${nq.questionHtml}</div>
           </div>
           ${figHtml}
           ${optionsHtml}
           ${!isTeacher ? `<div class="work-grid ${workClass}" title="5mm 手寫草稿格"></div><div class="pq-ans">答：<i></i></div>` : teacherKeyHtml}
         </div>
+      `;
+    };
+
+    const questionsHtml = grouped.sections.map(sec => {
+      const itemsHtml = sec.items.map(({ item, qNo }) => renderQuestionItemHtml(item, qNo)).join('');
+      return `
+        <section class="print-section print-section-${escHtml(sec.id)}">
+          <h3 class="print-section-head">${escHtml(sec.chineseNo)}、${escHtml(sec.title)} <small>（第 ${sec.startNo}${sec.endNo > sec.startNo ? `～${sec.endNo}` : ''} 題，共 ${sec.count} 題）</small></h3>
+          <div class="print-section-body">${itemsHtml}</div>
+        </section>
       `;
     }).join('');
 
@@ -1392,7 +1489,7 @@
         <header class="paper-head">
           <div>
             <h2>${escHtml(badgeTitle)}</h2>
-            <div class="sub">${isTeacher ? `教師與家長專用解答本 · 共 ${selectedQuestions.length} 題（含線段圖、直式步驟與盲點診斷）` : '得分：________　作答時間：___ 分 ___ 秒'}</div>
+            <div class="sub">${isTeacher ? `教師與家長專用解答本 · 共 ${grouped.ordered.length} 題（含線段圖、直式步驟與盲點診斷）` : '得分：________　作答時間：___ 分 ___ 秒'}</div>
             <div class="paper-fields">
               <span>班級：<i></i></span>
               <span>座號：<i></i></span>
@@ -1546,6 +1643,7 @@
     filterArenaPool,
     getCascadeStats,
     renderArenaHtml,
+    groupQuestionsForPrint,
     buildPaperSheetHtml,
     computeCloudActivityCount,
     buildCloudPayload,

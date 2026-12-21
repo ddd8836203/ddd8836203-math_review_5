@@ -125,9 +125,11 @@
       examMode: 'instant',
       explicitIds: null,
       sortOrder: 'default',
+      preserveOrder: false,
     },
     arenaRounds: {}, // P9: 本機單輪作答暫存（不推雲端，僅保存當輪未完成/批改畫面）
     arenaSortMode: 'id', // BoardSortCore 熱力題盤排序模式 ('id' | 'net' | 'err')
+    arenaPreserveOrder: false, // 掃碼對答案模式：鎖定紙本原題號順序（不覆寫 g5_math_board_sort）
     arenaDrawerOpen: false, // 考場熱力題盤抽屜展開狀態
     printConfig: {
       unitIds: ['EXAM_MID2'],
@@ -1216,9 +1218,12 @@
     const poolSet = new Set(poolIds);
 
     const curSortMode = state.arenaSortMode || 'id';
+    const isPreserveOrder = !!(f.preserveOrder || state.arenaPreserveOrder);
     if (!r || forceRebuildQueue) {
       let orderedIds = poolIds;
-      if (curSortMode === 'id') {
+      if (isPreserveOrder) {
+        orderedIds = poolIds;
+      } else if (curSortMode === 'id') {
         if (f.explicitIds && f.explicitIds.length > 0) {
           orderedIds = f.explicitIds.filter(id => poolSet.has(id));
         } else if (f.unit === 'ERROR_BOOK' || f.errorsOnly || isExamUnitId(f.unit)) {
@@ -1228,7 +1233,7 @@
       r = {
         roundKey: key,
         queueIds: orderedIds,
-        sortMode: curSortMode,
+        sortMode: isPreserveOrder ? 'id' : curSortMode,
         cursor: 0,
         answered: {},
         subAnswered: {},
@@ -1242,6 +1247,19 @@
         startedAt: Date.now(),
       };
       state.arenaRounds[key] = r;
+    } else if (isPreserveOrder) {
+      const prevCurId = (Array.isArray(r.queueIds) && r.queueIds[r.cursor]) ? r.queueIds[r.cursor] : null;
+      r.queueIds = [...poolIds];
+      r.sortMode = 'id';
+      if (prevCurId) {
+        const foundIdx = r.queueIds.indexOf(prevCurId);
+        r.cursor = foundIdx !== -1 ? foundIdx : 0;
+      } else {
+        r.cursor = 0;
+      }
+      if (!r.subAnswered) r.subAnswered = {};
+      if (!r.subExamDrafts) r.subExamDrafts = {};
+      if (r.cursor >= r.queueIds.length) r.cursor = Math.max(0, r.queueIds.length - 1);
     } else {
       const prevCurId = (Array.isArray(r.queueIds) && r.queueIds[r.cursor]) ? r.queueIds[r.cursor] : null;
       const roundMode = r.sortMode || 'id';
@@ -1297,6 +1315,7 @@
       f.band = normBand.length === 1 ? normBand[0] : normBand;
     }
 
+    f.preserveOrder = !!(state.arenaPreserveOrder && Array.isArray(f.explicitIds) && f.explicitIds.length > 0);
     const rawPool = MathArena.filterArenaPool(QUESTION_BANK, state, f);
     const round = getOrCreateArenaRound(rawPool, false);
     const byId = new Map(rawPool.map(q => [q.id, q]));
@@ -1306,9 +1325,11 @@
     state.quizIndex = round.cursor || 0;
     state.currentUnitId = (f.unit !== 'ALL' && f.unit !== 'ERROR_BOOK') ? f.unit : (orderedPool[0] ? orderedPool[0].unitId : null);
 
-    const sortToolbarHtml = (window.BoardSortCore && typeof window.BoardSortCore.renderToolbarHtml === 'function')
-      ? window.BoardSortCore.renderToolbarHtml(state.arenaSortMode)
-      : '';
+    const sortToolbarHtml = state.arenaPreserveOrder
+      ? '<div class="bsc-locked-note">📌 掃碼對答案模式：已鎖定紙本原題號順序</div>'
+      : ((window.BoardSortCore && typeof window.BoardSortCore.renderToolbarHtml === 'function')
+        ? window.BoardSortCore.renderToolbarHtml(state.arenaSortMode)
+        : '');
 
     app.innerHTML = MathArena.renderArenaHtml({
       units: UNITS,
@@ -1353,6 +1374,8 @@
     const openCascadeBtn = document.getElementById('btn-arena-open-cascade');
     if (openCascadeBtn) {
       openCascadeBtn.addEventListener('click', () => {
+        state.arenaPreserveOrder = false;
+        state.arenaFilter.preserveOrder = false;
         state.arenaFilter.explicitIds = null;
         saveArenaLocalState();
         renderArenaView();
@@ -1362,10 +1385,11 @@
     const resetFilterBtn = document.getElementById('btn-arena-reset-filters');
     if (resetFilterBtn) {
       resetFilterBtn.addEventListener('click', () => {
+        state.arenaPreserveOrder = false;
         state.arenaFilter = {
           unit: 'EXAM_MID2', batch: 'ALL', school: 'ALL', band: 'ALL',
           errorsOnly: false, examMode: state.arenaFilter.examMode || 'instant',
-          explicitIds: null, sortOrder: 'default',
+          explicitIds: null, sortOrder: 'default', preserveOrder: false,
         };
         state.selectedBatches = [...ALL_MATH_BATCHES];
         saveState();
@@ -1376,6 +1400,8 @@
     // 3-layer cascading filter pills (題型與難度支援複選，題型變更同步回首頁)
     app.querySelectorAll('[data-filter-unit]').forEach(btn => {
       btn.addEventListener('click', () => {
+        state.arenaPreserveOrder = false;
+        state.arenaFilter.preserveOrder = false;
         state.arenaFilter.unit = btn.getAttribute('data-filter-unit');
         state.arenaFilter.explicitIds = null;
         state.arenaFilter.errorsOnly = false;
@@ -1387,6 +1413,8 @@
     app.querySelectorAll('[data-filter-batch]').forEach(btn => {
       btn.addEventListener('click', () => {
         if (btn.disabled) return;
+        state.arenaPreserveOrder = false;
+        state.arenaFilter.preserveOrder = false;
         const clickedId = btn.getAttribute('data-filter-batch') || 'ALL';
         const stats = MathArena.getCascadeStats(QUESTION_BANK, state, state.arenaFilter);
         const nextList = MathArena.toggleFilterSelection(state.arenaFilter.batch, clickedId, ALL_MATH_BATCHES, stats.batchCounts);
@@ -1410,6 +1438,8 @@
     app.querySelectorAll('[data-filter-band]').forEach(btn => {
       btn.addEventListener('click', () => {
         if (btn.disabled) return;
+        state.arenaPreserveOrder = false;
+        state.arenaFilter.preserveOrder = false;
         const clickedId = btn.getAttribute('data-filter-band') || 'ALL';
         const stats = MathArena.getCascadeStats(QUESTION_BANK, state, state.arenaFilter);
         const nextList = MathArena.toggleFilterSelection(state.arenaFilter.band, clickedId, ALL_MATH_BANDS, stats.bandCounts);
@@ -1479,7 +1509,7 @@
     if (dt3) dt3.addEventListener('click', toggleDrawer);
 
     const drawerEl = document.getElementById('arena-grid-drawer');
-    if (drawerEl && window.BoardSortCore && typeof window.BoardSortCore.bindToolbar === 'function') {
+    if (drawerEl && !state.arenaPreserveOrder && window.BoardSortCore && typeof window.BoardSortCore.bindToolbar === 'function') {
       window.BoardSortCore.bindToolbar(drawerEl, (mode) => {
         const curQ = pool[round.cursor] || null;
         const curId = curQ ? curQ.id : null;
@@ -1852,11 +1882,14 @@
     }
   }
 
-  function startQuiz(mode, unitId = null, schoolId = null, explicitIds = null) {
+  function startQuiz(mode, unitId = null, schoolId = null, explicitIds = null, opts = null) {
+    const o = opts || {};
+    const preserveOrder = !!(o.preserveOrder && Array.isArray(explicitIds) && explicitIds.length > 0);
     state.quizMode = mode;
     state.currentUnitId = unitId;
     state.sessionAnswers = [];
     state.arenaDrawerOpen = false;
+    state.arenaPreserveOrder = preserveOrder;
 
     if (schoolId) state.examSchool = schoolId;
 
@@ -1872,6 +1905,7 @@
         examMode: 'instant',
         explicitIds: [...explicitIds],
         sortOrder: 'default',
+        preserveOrder,
       };
     } else if (mode === 'unit') {
       state.arenaFilter = {
@@ -1883,6 +1917,7 @@
         examMode: 'instant',
         explicitIds: null,
         sortOrder: 'default',
+        preserveOrder: false,
       };
       if (initialBatch !== 'ALL' && MathArena.filterArenaPool(QUESTION_BANK, state, state.arenaFilter).length === 0) {
         state.arenaFilter.batch = 'ALL';
@@ -1898,6 +1933,7 @@
         examMode: 'instant',
         explicitIds: null,
         sortOrder: 'default',
+        preserveOrder: false,
       };
     } else if (mode === 'error_book') {
       state.arenaFilter = {
@@ -1909,6 +1945,7 @@
         examMode: 'instant',
         explicitIds: null,
         sortOrder: 'default',
+        preserveOrder: false,
       };
     } else if (mode === 'mental_mixed') {
       const mentalPool = QUESTION_BANK.filter(q => q.batch === '純腦力體操');
@@ -1925,6 +1962,7 @@
         examMode: 'instant',
         explicitIds: ladder.map(q => q.id),
         sortOrder: 'ladder',
+        preserveOrder: false,
       };
     } else {
       const filtered = filterQuestionsByBatches(QUESTION_BANK);
@@ -1937,6 +1975,7 @@
         examMode: 'instant',
         explicitIds: shuffle(filtered).slice(0, 10).map(q => q.id),
         sortOrder: 'default',
+        preserveOrder: false,
       };
     }
 
@@ -2891,15 +2930,23 @@
     }
     if (selected.length === 0) {
       selected = shuffle(pool).slice(0, actualCount);
-      state.printSelectionIds = selected.map(q => q.id);
     }
+
+    const grouped = (window.MathArena && typeof window.MathArena.groupQuestionsForPrint === 'function')
+      ? window.MathArena.groupQuestionsForPrint(selected, {
+          kidsMath: window.KidsMath || null,
+          formatMathForKids,
+        })
+      : { ordered: selected, sections: [] };
+    const ordered = Array.isArray(grouped.ordered) && grouped.ordered.length > 0 ? grouped.ordered : selected;
+    state.printSelectionIds = ordered.map(q => q.id);
 
     // 依人員與題目 ID 組裝 QR Code 網址，支援直接在 iPad/手機掃描時自動切回該人員帳號對答案（錯題卷模式附帶 mode=error_book，>15題自動壓縮為 q_idx）
     const checkUrl = window.PrintQRCore.buildPrintQrUrl({
       defaultPublicUrl: 'https://ddd8836203.github.io/ddd8836203-math_review_5/',
       user: state.currentUser,
       mode: hasErrorBook ? 'error_book' : '',
-      selected,
+      selected: ordered,
       bank: QUESTION_BANK,
     });
     const qrSvg = makeQRCode(checkUrl);
@@ -2921,7 +2968,7 @@
       mainTitle = `康軒版國小五上數學 特訓測驗卷 【${uNames}】`;
     }
 
-    container.innerHTML = MathArena.buildPaperSheetHtml(selected, {
+    container.innerHTML = MathArena.buildPaperSheetHtml(ordered, {
       printMode: state.printConfig.printMode || 'student',
       curUser,
       workSize: state.printConfig.workSize,
@@ -3084,7 +3131,8 @@
     if (selected.length > 0) {
       const curU = getCurrentUserObj();
       const mode = (resolved.modeParam === 'error_book') ? 'error_book' : 'mixed';
-      startQuiz(mode, selected[0].unitId, null, selected.map(q => q.id));
+      state.arenaPreserveOrder = true;
+      startQuiz(mode, selected[0].unitId, null, selected.map(q => q.id), { preserveOrder: true });
       if (resolved.modeParam === 'error_book') {
         showToast(`已載入【${curU.name}】的 A4 錯題消滅卷！算對自動消滅錯題！`);
       } else {
@@ -3092,6 +3140,8 @@
       }
       return true;
     }
+    state.arenaPreserveOrder = false;
+    if (state.arenaFilter) state.arenaFilter.preserveOrder = false;
     return false;
   }
 
@@ -3173,6 +3223,8 @@
     const navArenaBtn = document.getElementById('nav-arena');
     if (navArenaBtn) {
       navArenaBtn.addEventListener('click', () => {
+        state.arenaPreserveOrder = false;
+        state.arenaFilter.preserveOrder = false;
         state.arenaFilter.explicitIds = null;
         const syncedBatch = selectedBatchesToArenaBatch(state.selectedBatches);
         state.arenaFilter.batch = syncedBatch;
