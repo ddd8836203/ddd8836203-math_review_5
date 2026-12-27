@@ -6,6 +6,17 @@
 (function (root) {
   'use strict';
 
+  function getMistakeSyncCore() {
+    if (root && root.MistakeSyncCore) return root.MistakeSyncCore;
+    if (typeof MistakeSyncCore !== 'undefined') return MistakeSyncCore;
+    if (typeof require === 'function') {
+      try {
+        return require('./mistake_sync_core.js');
+      } catch (e) {}
+    }
+    return null;
+  }
+
   const TRAP_LABEL_MAP = {
     // U06 異分母分數的加減 (10)
     U06_ADD_DENOM: '分母直接加減',
@@ -436,6 +447,58 @@
             ans.qId = map[ans.qId];
             migratedCount++;
           }
+        }
+      }
+    }
+
+    if (stateObj.mistakeState && typeof stateObj.mistakeState === 'object' && !Array.isArray(stateObj.mistakeState)) {
+      const msc = getMistakeSyncCore();
+      const nextMistakeState = {};
+      const mergeSingle = (id, entry) => {
+        if (!entry || typeof entry !== 'object') return;
+        if (msc && typeof msc.mergeMistakeState === 'function') {
+          const merged = msc.mergeMistakeState(
+            nextMistakeState[id] ? { [id]: nextMistakeState[id] } : {},
+            { [id]: entry }
+          );
+          if (merged[id]) nextMistakeState[id] = merged[id];
+        } else {
+          const cur = nextMistakeState[id];
+          if (!cur) {
+            nextMistakeState[id] = Object.assign({}, entry);
+          } else {
+            const va = Number(cur.v) || 0;
+            const vb = Number(entry.v) || 0;
+            const ta = Number(cur.ts) || 0;
+            const tb = Number(entry.ts) || 0;
+            if (vb > va || (vb === va && tb > ta) || (vb === va && tb === ta && Number(entry.in) === 0)) {
+              nextMistakeState[id] = Object.assign({}, entry);
+            }
+          }
+        }
+      };
+
+      for (const oldId of Object.keys(stateObj.mistakeState)) {
+        const entry = stateObj.mistakeState[oldId];
+        const newId = map[oldId] || oldId;
+        if (map[oldId]) {
+          migratedCount++;
+          if (!capturedBackup.mistakeState) capturedBackup.mistakeState = {};
+          if (capturedBackup.mistakeState[oldId] === undefined) {
+            capturedBackup.mistakeState[oldId] = Object.assign({}, entry);
+            touchedBackup = true;
+          }
+        }
+        mergeSingle(newId, entry);
+      }
+      stateObj.mistakeState = nextMistakeState;
+      if (Object.keys(nextMistakeState).length > 0) {
+        if (msc && typeof msc.deriveErrorBook === 'function') {
+          stateObj.errorBook = msc.deriveErrorBook(nextMistakeState);
+        } else {
+          stateObj.errorBook = Object.keys(nextMistakeState)
+            .filter(id => nextMistakeState[id] && Number(nextMistakeState[id].in) === 1)
+            .sort();
         }
       }
     }
@@ -1521,12 +1584,35 @@
     const okKeys = snap.successCounts && typeof snap.successCounts === 'object' ? Object.keys(snap.successCounts).length : 0;
     const errKeys = snap.errorCounts && typeof snap.errorCounts === 'object' ? Object.keys(snap.errorCounts).length : 0;
     const slowKeys = snap.slowCounts && typeof snap.slowCounts === 'object' ? Object.keys(snap.slowCounts).length : 0;
-    return histLen + errBookLen + okKeys + errKeys + slowKeys;
+    const mistakeStateKeys = snap.mistakeState && typeof snap.mistakeState === 'object' && !Array.isArray(snap.mistakeState)
+      ? Object.keys(snap.mistakeState).length
+      : 0;
+    return histLen + errBookLen + okKeys + errKeys + slowKeys + mistakeStateKeys;
   }
 
   function clonePlainObject(obj) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
     return Object.assign({}, obj);
+  }
+
+  function cloneMistakeStateMap(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const msc = getMistakeSyncCore();
+    const out = {};
+    for (const id of Object.keys(raw)) {
+      if (!id) continue;
+      const e = raw[id];
+      if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
+      const ts = msc && typeof msc.normalizeTimestamp === 'function'
+        ? msc.normalizeTimestamp(e.ts)
+        : (Number(e.ts) || 0);
+      out[id] = {
+        v: Math.max(0, Math.floor(Number(e.v) || 0)),
+        in: (Number(e.in) === 1 || e.in === true) ? 1 : 0,
+        ts,
+      };
+    }
+    return out;
   }
 
   /**
@@ -1535,10 +1621,19 @@
   function buildCloudPayload(stateObj, opts) {
     const s = stateObj || {};
     const o = opts || {};
+    const msc = getMistakeSyncCore();
+    const mistakeState = cloneMistakeStateMap(s.mistakeState);
+    const hasMistakeState = Object.keys(mistakeState).length > 0;
+    const errorBook = hasMistakeState
+      ? (msc && typeof msc.deriveErrorBook === 'function'
+        ? msc.deriveErrorBook(mistakeState)
+        : Object.keys(mistakeState).filter(id => mistakeState[id].in === 1).sort())
+      : (Array.isArray(s.errorBook) ? [...s.errorBook] : []);
     const payload = {
       userId: o.userId || s.currentUser || 'hugo',
-      updatedAt: Number(o.updatedAt != null ? o.updatedAt : s.updatedAt) || Date.now(),
-      errorBook: Array.isArray(s.errorBook) ? [...s.errorBook] : [],
+      updatedAt: o.updatedAt != null ? (Number(o.updatedAt) || 0) : (Number(s.updatedAt) || Date.now()),
+      mistakeState,
+      errorBook,
       errorCounts: clonePlainObject(s.errorCounts),
       successCounts: clonePlainObject(s.successCounts),
       slowCounts: clonePlainObject(s.slowCounts),
@@ -1565,11 +1660,19 @@
     if (!cloudData || typeof cloudData !== 'object') {
       return { data: null, migratedCount: 0 };
     }
+    const msc = getMistakeSyncCore();
+    const mistakeState = cloneMistakeStateMap(cloudData.mistakeState);
+    const hasMistakeState = Object.keys(mistakeState).length > 0;
     const clean = {
       userId: cloudData.userId || '',
       updatedAt: Number(cloudData.updatedAt) || 0,
       resetAt: Number(cloudData.resetAt) || 0,
-      errorBook: Array.isArray(cloudData.errorBook) ? [...cloudData.errorBook] : [],
+      mistakeState,
+      errorBook: hasMistakeState
+        ? (msc && typeof msc.deriveErrorBook === 'function'
+          ? msc.deriveErrorBook(mistakeState)
+          : Object.keys(mistakeState).filter(id => mistakeState[id].in === 1).sort())
+        : (Array.isArray(cloudData.errorBook) ? [...cloudData.errorBook] : []),
       errorCounts: clonePlainObject(cloudData.errorCounts),
       successCounts: clonePlainObject(cloudData.successCounts),
       slowCounts: clonePlainObject(cloudData.slowCounts),
@@ -1584,6 +1687,128 @@
     };
     const mig = migrateLegacyIdsInState(clean, questionBank || []);
     return { data: clean, migratedCount: mig.migratedCount || 0 };
+  }
+
+  function mergeHistoryLists(localList, remoteList) {
+    const loc = Array.isArray(localList) ? localList : [];
+    const rem = Array.isArray(remoteList) ? remoteList : [];
+    const out = [];
+    const seen = new Set();
+    const keyOf = (h) => {
+      if (!h || typeof h !== 'object') return '';
+      return `${h.date || ''}|${h.mode || ''}|${h.unitId || ''}|${h.total || 0}|${h.okCnt || 0}|${h.slowCnt || 0}|${h.badCnt || 0}`;
+    };
+    for (const h of [...rem, ...loc]) {
+      const k = keyOf(h);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(Object.assign({}, h));
+    }
+    return {
+      merged: out,
+      changedLocal: out.length !== loc.length,
+      changedRemote: out.length !== rem.length,
+    };
+  }
+
+  /**
+   * 整合 MistakeSyncCore.syncMistakePayload 的雙向雲端同步合併器：
+   * - 納入 errorCounts / successCounts / slowCounts 單調最大值合併
+   * - 支援 resetAt 跨裝置重置仲裁、空本機保護與 updatedAt 嚴格保真
+   */
+  function mergeCloudUsersWithMistakeCore(localSnap, cloudSnap, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const msc = getMistakeSyncCore();
+    const locClean = localSnap ? sanitizeAndMigrateCloudUser(localSnap, o.questionBank).data : {};
+    const remClean = cloudSnap ? sanitizeAndMigrateCloudUser(cloudSnap, o.questionBank).data : null;
+
+    if (!msc || typeof msc.syncMistakePayload !== 'function') {
+      const fallbackDecision = decideCloudSyncAction(locClean, remClean);
+      const chosen = fallbackDecision.action === 'pull' && remClean ? remClean : locClean;
+      return {
+        action: fallbackDecision.action,
+        reason: fallbackDecision.reason,
+        data: chosen,
+        mistakeState: chosen.mistakeState || {},
+        errorBook: chosen.errorBook || [],
+        updatedAt: Number(chosen.updatedAt) || 0,
+      };
+    }
+
+    const syncRes = msc.syncMistakePayload(locClean, remClean, {
+      errorBookKey: 'errorBook',
+      stateKey: 'mistakeState',
+      countKeys: ['errorCounts', 'successCounts', 'slowCounts'],
+      allowEmptyPush: !!o.allowEmptyPush,
+      localUpdatedAt: o.localUpdatedAt !== undefined ? o.localUpdatedAt : locClean.updatedAt,
+      remoteUpdatedAt: o.remoteUpdatedAt !== undefined ? o.remoteUpdatedAt : (remClean ? remClean.updatedAt : 0),
+    });
+
+    const isFixedSnapshotReason = (
+      syncRes.reason === 'remote_reset' ||
+      syncRes.reason === 'local_reset' ||
+      syncRes.reason === 'guard_empty_local' ||
+      syncRes.reason === 'init_cloud' ||
+      syncRes.reason === 'both_empty'
+    );
+
+    const data = Object.assign({}, syncRes.data);
+    data.userId = o.userId || data.userId || locClean.userId || (remClean && remClean.userId) || '';
+    data.mistakeState = syncRes.mistakeState || {};
+    data.errorBook = syncRes.errorBook || [];
+    data.errorCounts = clonePlainObject(data.errorCounts);
+    data.successCounts = clonePlainObject(data.successCounts);
+    data.slowCounts = clonePlainObject(data.slowCounts);
+    data.updatedAt = syncRes.updatedAt;
+
+    if (isFixedSnapshotReason) {
+      data.fullHistory = Array.isArray(data.fullHistory) ? data.fullHistory.map(h => Object.assign({}, h)) : [];
+      data.unitProgress = clonePlainObject(data.unitProgress);
+      data.selectedBatches = Array.isArray(data.selectedBatches) && data.selectedBatches.length > 0
+        ? [...data.selectedBatches]
+        : ['課本原型題', '奧數天梯', '純腦力體操', '段考真題'];
+      if (syncRes.reason === 'remote_reset' || syncRes.reason === 'local_reset') {
+        data.u05LegacyBackup = null;
+      }
+      return Object.assign({}, syncRes, { data });
+    }
+
+    const locTs = msc.normalizeTimestamp(o.localUpdatedAt !== undefined ? o.localUpdatedAt : locClean.updatedAt);
+    const remTs = remClean ? msc.normalizeTimestamp(o.remoteUpdatedAt !== undefined ? o.remoteUpdatedAt : remClean.updatedAt) : 0;
+    const histMerge = mergeHistoryLists(locClean.fullHistory, remClean ? remClean.fullHistory : []);
+    data.fullHistory = histMerge.merged;
+
+    data.unitProgress = remTs > locTs
+      ? Object.assign({}, clonePlainObject(locClean.unitProgress), clonePlainObject(remClean && remClean.unitProgress))
+      : Object.assign({}, clonePlainObject(remClean && remClean.unitProgress), clonePlainObject(locClean.unitProgress));
+
+    if (remTs > locTs && remClean && Array.isArray(remClean.selectedBatches) && remClean.selectedBatches.length > 0) {
+      data.selectedBatches = [...remClean.selectedBatches];
+    } else if (Array.isArray(locClean.selectedBatches) && locClean.selectedBatches.length > 0) {
+      data.selectedBatches = [...locClean.selectedBatches];
+    } else if (remClean && Array.isArray(remClean.selectedBatches) && remClean.selectedBatches.length > 0) {
+      data.selectedBatches = [...remClean.selectedBatches];
+    } else {
+      data.selectedBatches = ['課本原型題', '奧數天梯', '純腦力體操', '段考真題'];
+    }
+
+    const backup = locClean.u05LegacyBackup || (remClean && remClean.u05LegacyBackup) || null;
+    if (backup) {
+      data.u05LegacyBackup = JSON.parse(JSON.stringify(backup));
+    } else {
+      delete data.u05LegacyBackup;
+    }
+
+    let action = syncRes.action;
+    if (histMerge.changedLocal && histMerge.changedRemote) {
+      action = 'merge_push';
+    } else if (histMerge.changedLocal) {
+      action = (action === 'push' || action === 'merge_push') ? 'merge_push' : 'pull';
+    } else if (histMerge.changedRemote) {
+      action = (action === 'pull' || action === 'merge_push') ? 'merge_push' : 'push';
+    }
+
+    return Object.assign({}, syncRes, { action, data });
   }
 
   /**
@@ -1649,6 +1874,7 @@
     buildCloudPayload,
     sanitizeAndMigrateCloudUser,
     decideCloudSyncAction,
+    mergeCloudUsersWithMistakeCore,
   };
 
   if (typeof module !== 'undefined' && module.exports) {

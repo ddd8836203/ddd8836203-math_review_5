@@ -109,12 +109,14 @@
     resumeTargetIdx: null, // 進入測驗時偵測到的上次斷點題號
     unitProgress: {}, // 各單元進行到的最後題號 { [unitId]: lastIndex }
     sessionAnswers: [], // { qId, result: 'ok'|'slow'|'bad', time }
+    mistakeState: {}, // { [qId]: { v, in, ts } }
     errorBook: [], // [ qId, ... ]
     errorCounts: {}, // { [qId]: count }
     successCounts: {}, // { [qId]: count }
     slowCounts: {}, // { [qId]: count }
     fullHistory: [], // [ session, ... ]
     updatedAt: 0,
+    resetAt: 0,
     u05LegacyBackup: null, // P9: 保留 u05_* 轉移前備份，確保回滾無損
     arenaFilter: {
       unit: 'EXAM_MID2',
@@ -148,6 +150,7 @@
   // 本地儲存 (LocalStorage 多帳號命名空間隔離 + 舊資料無損移轉)
   // -------------------------------------------------------
   const STORAGE_KEYS = {
+    mistakeState: 'mistakeState',
     errorBook: 'g5_math_error_book',
     errorCounts: 'g5_math_error_counts',
     successCounts: 'g5_math_success_counts',
@@ -184,6 +187,7 @@
       if (localStorage.getItem(GLOBAL_STORAGE_KEYS.migratedV1) === '1') return;
       let migratedAny = false;
       Object.values(STORAGE_KEYS).forEach(baseKey => {
+        if (baseKey === STORAGE_KEYS.mistakeState) return;
         const legacyVal = localStorage.getItem(baseKey);
         const rexKey = getUserStorageKey(baseKey, 'hugo');
         if (legacyVal !== null && localStorage.getItem(rexKey) === null) {
@@ -200,12 +204,78 @@
     }
   }
 
+  function deriveErrorBookFromState(mistakeMap, fallbackList) {
+    if (window.MistakeSyncCore && typeof window.MistakeSyncCore.deriveErrorBook === 'function') {
+      return window.MistakeSyncCore.deriveErrorBook(mistakeMap || {});
+    }
+    if (mistakeMap && typeof mistakeMap === 'object' && !Array.isArray(mistakeMap)) {
+      return Object.keys(mistakeMap)
+        .filter(id => mistakeMap[id] && (Number(mistakeMap[id].in) === 1 || mistakeMap[id].in === true))
+        .sort();
+    }
+    return Array.isArray(fallbackList) ? [...fallbackList] : [];
+  }
+
+  function ensureMistakeStateSeededFromErrorBook() {
+    if (state.mistakeState && typeof state.mistakeState === 'object' && Object.keys(state.mistakeState).length > 0) {
+      return;
+    }
+    if (!Array.isArray(state.errorBook) || state.errorBook.length === 0) {
+      state.mistakeState = state.mistakeState || {};
+      return;
+    }
+    if (window.MistakeSyncCore && typeof window.MistakeSyncCore.bootstrapMistakeState === 'function') {
+      state.mistakeState = window.MistakeSyncCore.bootstrapMistakeState(
+        { errorBook: state.errorBook, updatedAt: state.updatedAt || 1 },
+        null
+      );
+    } else {
+      const seeded = {};
+      const seedTs = state.updatedAt || 1;
+      state.errorBook.forEach(id => {
+        if (id) seeded[id] = { v: 1, in: 1, ts: seedTs };
+      });
+      state.mistakeState = seeded;
+    }
+  }
+
+  function applyAddMistake(qId, ts = Date.now()) {
+    if (!qId) return;
+    ensureMistakeStateSeededFromErrorBook();
+    if (window.MistakeSyncCore && typeof window.MistakeSyncCore.addMistake === 'function') {
+      state.mistakeState = window.MistakeSyncCore.addMistake(state.mistakeState, qId, ts);
+      state.errorBook = window.MistakeSyncCore.deriveErrorBook(state.mistakeState);
+    } else {
+      state.mistakeState = state.mistakeState || {};
+      const cur = state.mistakeState[qId] || { v: 0, in: 0, ts: 0 };
+      state.mistakeState[qId] = { v: (Number(cur.v) || 0) + 1, in: 1, ts: Math.max(ts, Number(cur.ts) || 0) };
+      if (!state.errorBook.includes(qId)) state.errorBook.push(qId);
+    }
+  }
+
+  function applyRemoveMistake(qId, ts = Date.now()) {
+    if (!qId) return;
+    ensureMistakeStateSeededFromErrorBook();
+    if (window.MistakeSyncCore && typeof window.MistakeSyncCore.removeMistake === 'function') {
+      state.mistakeState = window.MistakeSyncCore.removeMistake(state.mistakeState, qId, ts);
+      state.errorBook = window.MistakeSyncCore.deriveErrorBook(state.mistakeState);
+    } else {
+      state.mistakeState = state.mistakeState || {};
+      const cur = state.mistakeState[qId] || { v: 0, in: 0, ts: 0 };
+      state.mistakeState[qId] = { v: (Number(cur.v) || 0) + 1, in: 0, ts: Math.max(ts, Number(cur.ts) || 0) };
+      state.errorBook = state.errorBook.filter(id => id !== qId);
+    }
+  }
+
   function loadUserStatsSummary(userId) {
     try {
+      const msRaw = localStorage.getItem(getUserStorageKey(STORAGE_KEYS.mistakeState, userId));
       const ebRaw = localStorage.getItem(getUserStorageKey(STORAGE_KEYS.errorBook, userId));
       const scRaw = localStorage.getItem(getUserStorageKey(STORAGE_KEYS.successCounts, userId));
       const fhRaw = localStorage.getItem(getUserStorageKey(STORAGE_KEYS.history, userId));
-      const ebOrig = ebRaw ? JSON.parse(ebRaw) : [];
+      const msParsed = msRaw ? JSON.parse(msRaw) : null;
+      const hasMs = msParsed && typeof msParsed === 'object' && !Array.isArray(msParsed) && Object.keys(msParsed).length > 0;
+      const ebOrig = hasMs ? deriveErrorBookFromState(msParsed, []) : (ebRaw ? JSON.parse(ebRaw) : []);
       const scOrig = scRaw ? JSON.parse(scRaw) : {};
       const fh = fhRaw ? JSON.parse(fhRaw) : [];
       const lMap = (window.MathArena && window.MathArena.buildLegacyIdMap)
@@ -240,8 +310,15 @@
       state.cloudDbUrl = (savedCloudUrl && savedCloudUrl.trim()) ? savedCloudUrl.trim() : DEFAULT_CLOUD_DB_URL;
 
       const uid = state.currentUser;
+      const msRaw = localStorage.getItem(getUserStorageKey(STORAGE_KEYS.mistakeState, uid));
+      const msParsed = msRaw ? JSON.parse(msRaw) : {};
+      state.mistakeState = (msParsed && typeof msParsed === 'object' && !Array.isArray(msParsed)) ? msParsed : {};
+
       const eb = localStorage.getItem(getUserStorageKey(STORAGE_KEYS.errorBook, uid));
-      state.errorBook = eb ? JSON.parse(eb) : [];
+      const rawEB = eb ? JSON.parse(eb) : [];
+      state.errorBook = Object.keys(state.mistakeState).length > 0
+        ? deriveErrorBookFromState(state.mistakeState, rawEB)
+        : (Array.isArray(rawEB) ? rawEB : []);
 
       const ec = localStorage.getItem(getUserStorageKey(STORAGE_KEYS.errorCounts, uid));
       state.errorCounts = ec ? JSON.parse(ec) : {};
@@ -260,6 +337,7 @@
 
       const ua = localStorage.getItem(getUserStorageKey(STORAGE_KEYS.updatedAt, uid));
       state.updatedAt = ua ? parseInt(ua, 10) || 0 : 0;
+      state.resetAt = 0;
 
       const sb = localStorage.getItem(getUserStorageKey(STORAGE_KEYS.batches, uid));
       if (sb) {
@@ -291,6 +369,7 @@
       if (window.MathArena && window.MathArena.migrateLegacyIdsInState) {
         const mig = window.MathArena.migrateLegacyIdsInState(state, QUESTION_BANK);
         if (mig.migratedCount > 0) {
+          localStorage.setItem(getUserStorageKey(STORAGE_KEYS.mistakeState, uid), JSON.stringify(state.mistakeState || {}));
           localStorage.setItem(getUserStorageKey(STORAGE_KEYS.errorBook, uid), JSON.stringify(state.errorBook));
           localStorage.setItem(getUserStorageKey(STORAGE_KEYS.errorCounts, uid), JSON.stringify(state.errorCounts));
           localStorage.setItem(getUserStorageKey(STORAGE_KEYS.successCounts, uid), JSON.stringify(state.successCounts));
@@ -324,9 +403,12 @@
 
   function saveState(skipCloudPush = false, preservedUpdatedAt = null) {
     const uid = state.currentUser;
-    state.updatedAt = (preservedUpdatedAt && preservedUpdatedAt > 0) ? preservedUpdatedAt : Date.now();
+    state.updatedAt = (preservedUpdatedAt !== null && preservedUpdatedAt !== undefined)
+      ? (Number(preservedUpdatedAt) || 0)
+      : Date.now();
     try {
       localStorage.setItem(GLOBAL_STORAGE_KEYS.currentUser, uid);
+      localStorage.setItem(getUserStorageKey(STORAGE_KEYS.mistakeState, uid), JSON.stringify(state.mistakeState || {}));
       localStorage.setItem(getUserStorageKey(STORAGE_KEYS.errorBook, uid), JSON.stringify(state.errorBook));
       localStorage.setItem(getUserStorageKey(STORAGE_KEYS.errorCounts, uid), JSON.stringify(state.errorCounts));
       localStorage.setItem(getUserStorageKey(STORAGE_KEYS.successCounts, uid), JSON.stringify(state.successCounts));
@@ -367,57 +449,203 @@
         const raw = localStorage.getItem(getUserStorageKey(key, uid));
         return raw ? JSON.parse(raw) : fallback;
       };
+      const ms = parseSafe(STORAGE_KEYS.mistakeState, {});
+      const mistakeState = (ms && typeof ms === 'object' && !Array.isArray(ms)) ? ms : {};
+      const rawEB = parseSafe(STORAGE_KEYS.errorBook, []);
+      const errorBook = Object.keys(mistakeState).length > 0
+        ? deriveErrorBookFromState(mistakeState, rawEB)
+        : (Array.isArray(rawEB) ? rawEB : []);
       return {
+        userId: uid,
         updatedAt: parseInt(localStorage.getItem(getUserStorageKey(STORAGE_KEYS.updatedAt, uid)) || '0', 10) || 0,
-        errorBook: parseSafe(STORAGE_KEYS.errorBook, []),
+        mistakeState,
+        errorBook,
         errorCounts: parseSafe(STORAGE_KEYS.errorCounts, {}),
         successCounts: parseSafe(STORAGE_KEYS.successCounts, {}),
         slowCounts: parseSafe(STORAGE_KEYS.slowCounts, {}),
         fullHistory: parseSafe(STORAGE_KEYS.history, []),
+        unitProgress: parseSafe(STORAGE_KEYS.unitProgress, {}),
+        selectedBatches: parseSafe(STORAGE_KEYS.batches, null),
+        u05LegacyBackup: parseSafe(LOCAL_ARENA_KEYS.legacyBackup, null),
       };
     } catch (e) {
-      return { updatedAt: 0, errorBook: [], errorCounts: {}, successCounts: {}, slowCounts: {}, fullHistory: [] };
+      return { userId: uid, updatedAt: 0, mistakeState: {}, errorBook: [], errorCounts: {}, successCounts: {}, slowCounts: {}, fullHistory: [], unitProgress: {} };
     }
+  }
+
+  function isLocalSnapEmpty(snap) {
+    if (window.MistakeSyncCore && typeof window.MistakeSyncCore.isSnapshotEmpty === 'function') {
+      return window.MistakeSyncCore.isSnapshotEmpty(snap, {
+        errorBookKey: 'errorBook',
+        stateKey: 'mistakeState',
+      });
+    }
+    const cnt = window.MathArena && window.MathArena.computeCloudActivityCount
+      ? window.MathArena.computeCloudActivityCount(snap)
+      : ((snap?.fullHistory?.length || 0) + Object.keys(snap?.successCounts || {}).length + (snap?.errorBook?.length || 0));
+    return cnt === 0;
+  }
+
+  function writeUserSnapToStorage(uid, snapData) {
+    if (!snapData || typeof snapData !== 'object') return;
+    localStorage.setItem(getUserStorageKey(STORAGE_KEYS.mistakeState, uid), JSON.stringify(snapData.mistakeState || {}));
+    localStorage.setItem(getUserStorageKey(STORAGE_KEYS.errorBook, uid), JSON.stringify(snapData.errorBook || []));
+    localStorage.setItem(getUserStorageKey(STORAGE_KEYS.errorCounts, uid), JSON.stringify(snapData.errorCounts || {}));
+    localStorage.setItem(getUserStorageKey(STORAGE_KEYS.successCounts, uid), JSON.stringify(snapData.successCounts || {}));
+    localStorage.setItem(getUserStorageKey(STORAGE_KEYS.slowCounts, uid), JSON.stringify(snapData.slowCounts || {}));
+    localStorage.setItem(getUserStorageKey(STORAGE_KEYS.history, uid), JSON.stringify(snapData.fullHistory || []));
+    localStorage.setItem(getUserStorageKey(STORAGE_KEYS.unitProgress, uid), JSON.stringify(snapData.unitProgress || {}));
+    if (Array.isArray(snapData.selectedBatches) && snapData.selectedBatches.length > 0) {
+      localStorage.setItem(getUserStorageKey(STORAGE_KEYS.batches, uid), JSON.stringify(snapData.selectedBatches));
+    }
+    if (snapData.u05LegacyBackup) {
+      localStorage.setItem(getUserStorageKey(LOCAL_ARENA_KEYS.legacyBackup, uid), JSON.stringify(snapData.u05LegacyBackup));
+    } else {
+      localStorage.removeItem(getUserStorageKey(LOCAL_ARENA_KEYS.legacyBackup, uid));
+    }
+    localStorage.setItem(getUserStorageKey(STORAGE_KEYS.updatedAt, uid), String(Number(snapData.updatedAt) || 0));
+  }
+
+  function applyCloudDataToActiveState(cloudData, reason) {
+    if (!cloudData || typeof cloudData !== 'object') return;
+    state.mistakeState = (cloudData.mistakeState && typeof cloudData.mistakeState === 'object' && !Array.isArray(cloudData.mistakeState))
+      ? Object.assign({}, cloudData.mistakeState)
+      : {};
+    state.errorBook = Object.keys(state.mistakeState).length > 0
+      ? deriveErrorBookFromState(state.mistakeState, cloudData.errorBook)
+      : (Array.isArray(cloudData.errorBook) ? [...cloudData.errorBook] : []);
+    state.errorCounts = Object.assign({}, cloudData.errorCounts || {});
+    state.successCounts = Object.assign({}, cloudData.successCounts || {});
+    state.slowCounts = Object.assign({}, cloudData.slowCounts || {});
+    state.fullHistory = Array.isArray(cloudData.fullHistory) ? cloudData.fullHistory.map(h => Object.assign({}, h)) : [];
+    state.unitProgress = Object.assign({}, cloudData.unitProgress || {});
+    if (Array.isArray(cloudData.selectedBatches) && cloudData.selectedBatches.length > 0) {
+      state.selectedBatches = [...cloudData.selectedBatches];
+    }
+    if (cloudData.u05LegacyBackup) {
+      state.u05LegacyBackup = cloudData.u05LegacyBackup;
+    } else if (reason === 'remote_reset' || reason === 'local_reset') {
+      state.u05LegacyBackup = null;
+    }
+    if (cloudData.resetAt) {
+      state.resetAt = Number(cloudData.resetAt) || 0;
+    }
+    if (window.MathArena && window.MathArena.migrateLegacyIdsInState) {
+      window.MathArena.migrateLegacyIdsInState(state, QUESTION_BANK);
+    }
+    const preservedTs = cloudData.updatedAt != null ? (Number(cloudData.updatedAt) || 0) : state.updatedAt;
+    saveState(true, preservedTs);
+  }
+
+  function rerenderActiveViewIfNeeded() {
+    if (state.view === 'dashboard') renderDashboardView();
+    else if (state.view === 'arena') renderArenaView();
+    else if (state.view === 'error_book') renderErrorBookView();
+    else if (state.view === 'print') renderPrintSetupView();
+  }
+
+  async function putUserPayloadToCloud(base, userId, snapObj, opts = {}) {
+    const payload = window.MathArena && window.MathArena.buildCloudPayload
+      ? window.MathArena.buildCloudPayload(snapObj, {
+          userId,
+          updatedAt: opts.updatedAt != null ? opts.updatedAt : (snapObj.updatedAt != null ? snapObj.updatedAt : state.updatedAt),
+          resetAt: opts.resetAt || snapObj.resetAt,
+        })
+      : {
+          userId,
+          updatedAt: opts.updatedAt != null ? opts.updatedAt : (snapObj.updatedAt || Date.now()),
+          mistakeState: snapObj.mistakeState || {},
+          errorBook: snapObj.errorBook || [],
+          errorCounts: snapObj.errorCounts || {},
+          successCounts: snapObj.successCounts || {},
+          slowCounts: snapObj.slowCounts || {},
+          fullHistory: snapObj.fullHistory || [],
+          selectedBatches: snapObj.selectedBatches || state.selectedBatches,
+          unitProgress: snapObj.unitProgress || {},
+        };
+    const res = await fetch(`${base}/g5_math_users/${userId}.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return res.ok;
   }
 
   async function pushToCloud(userId = state.currentUser, opts = {}) {
     const base = normalizeCloudUrl(state.cloudDbUrl);
     if (!base) return false;
 
-    const activityCnt = window.MathArena && window.MathArena.computeCloudActivityCount
-      ? window.MathArena.computeCloudActivityCount(state)
-      : ((state.fullHistory?.length || 0) + Object.keys(state.successCounts || {}).length + (state.errorBook?.length || 0));
+    const targetU = USERS.find(u => u.id === userId);
+    if (opts.forceReset && (!targetU || !targetU.isTest)) {
+      return false;
+    }
 
-    // P12 守衛：禁止尚未載入完成的空本機狀態蓋掉雲端紀錄（除非為合法重置請求）
-    if (activityCnt === 0 && !opts.forceReset) {
+    const localSnap = (userId === state.currentUser) ? state : readLocalUserSnap(userId);
+    // 守衛 1：禁止空本機狀態覆蓋雲端紀錄（除非為測試帳號合法重置請求）
+    if (isLocalSnapEmpty(localSnap) && !opts.forceReset) {
       state.cloudSyncStatus = 'synced';
       return false;
     }
 
     state.cloudSyncStatus = 'syncing';
-    const payload = window.MathArena && window.MathArena.buildCloudPayload
-      ? window.MathArena.buildCloudPayload(state, { userId, updatedAt: state.updatedAt || Date.now(), resetAt: opts.resetAt })
-      : {
-          userId,
-          updatedAt: state.updatedAt || Date.now(),
-          errorBook: state.errorBook,
-          errorCounts: state.errorCounts,
-          successCounts: state.successCounts,
-          slowCounts: state.slowCounts,
-          fullHistory: state.fullHistory,
-          selectedBatches: state.selectedBatches,
-          unitProgress: state.unitProgress,
-        };
     try {
-      const res = await fetch(`${base}/g5_math_users/${userId}.json`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (res.ok) {
-        state.cloudSyncStatus = 'synced';
-        return true;
+      // 守衛 2 (syncBeforePush)：非 forceReset 一律先 GET 雲端合併再決定是否 PUT；pull 時嚴禁 PUT
+      if (!opts.forceReset) {
+        const getRes = await fetch(`${base}/g5_math_users/${userId}.json`);
+        if (!getRes.ok) {
+          state.cloudSyncStatus = 'offline';
+          return false;
+        }
+        const rawCloud = await getRes.json();
+        const cloudData = (window.MathArena && window.MathArena.sanitizeAndMigrateCloudUser)
+          ? window.MathArena.sanitizeAndMigrateCloudUser(rawCloud, QUESTION_BANK).data
+          : rawCloud;
+
+        const decision = (window.MathArena && typeof window.MathArena.mergeCloudUsersWithMistakeCore === 'function')
+          ? window.MathArena.mergeCloudUsersWithMistakeCore(localSnap, cloudData, { userId, questionBank: QUESTION_BANK })
+          : (window.MathArena && window.MathArena.decideCloudSyncAction
+            ? window.MathArena.decideCloudSyncAction(localSnap, cloudData)
+            : { action: 'push', data: localSnap, updatedAt: localSnap.updatedAt });
+
+        if (decision.action === 'pull') {
+          const pullData = decision.data || cloudData;
+          if (userId === state.currentUser && pullData) {
+            applyCloudDataToActiveState(pullData, decision.reason);
+            rerenderActiveViewIfNeeded();
+          } else if (pullData) {
+            writeUserSnapToStorage(userId, pullData);
+          }
+          state.cloudSyncStatus = 'synced';
+          return true;
+        }
+
+        if (decision.action === 'noop') {
+          state.cloudSyncStatus = 'synced';
+          return true;
+        }
+
+        const mergedSnap = decision.data || localSnap;
+        if (decision.action === 'merge_push') {
+          if (userId === state.currentUser) {
+            applyCloudDataToActiveState(mergedSnap, decision.reason);
+          } else {
+            writeUserSnapToStorage(userId, mergedSnap);
+          }
+        }
+        const putOk = await putUserPayloadToCloud(base, userId, mergedSnap, {
+          updatedAt: decision.updatedAt != null ? decision.updatedAt : mergedSnap.updatedAt,
+          resetAt: opts.resetAt || mergedSnap.resetAt,
+        });
+        state.cloudSyncStatus = putOk ? 'synced' : 'offline';
+        return putOk;
       }
+
+      const resetOk = await putUserPayloadToCloud(base, userId, localSnap, {
+        updatedAt: opts.updatedAt != null ? opts.updatedAt : localSnap.updatedAt,
+        resetAt: opts.resetAt,
+      });
+      state.cloudSyncStatus = resetOk ? 'synced' : 'offline';
+      return resetOk;
     } catch (e) {
       state.cloudSyncStatus = 'offline';
     }
@@ -444,26 +672,14 @@
         if (!cleanOther) return;
 
         const localOther = readLocalUserSnap(u.id);
-        const decision = window.MathArena && window.MathArena.decideCloudSyncAction
-          ? window.MathArena.decideCloudSyncAction(localOther, cleanOther)
-          : { action: (cleanOther.updatedAt || 0) > (localOther.updatedAt || 0) ? 'pull' : 'noop' };
+        const decision = (window.MathArena && typeof window.MathArena.mergeCloudUsersWithMistakeCore === 'function')
+          ? window.MathArena.mergeCloudUsersWithMistakeCore(localOther, cleanOther, { userId: u.id, questionBank: QUESTION_BANK })
+          : (window.MathArena && window.MathArena.decideCloudSyncAction
+            ? window.MathArena.decideCloudSyncAction(localOther, cleanOther)
+            : { action: (cleanOther.updatedAt || 0) > (localOther.updatedAt || 0) ? 'pull' : 'noop', data: cleanOther });
 
-        if (decision.action === 'pull') {
-          localStorage.setItem(getUserStorageKey(STORAGE_KEYS.errorBook, u.id), JSON.stringify(cleanOther.errorBook || []));
-          localStorage.setItem(getUserStorageKey(STORAGE_KEYS.errorCounts, u.id), JSON.stringify(cleanOther.errorCounts || {}));
-          localStorage.setItem(getUserStorageKey(STORAGE_KEYS.successCounts, u.id), JSON.stringify(cleanOther.successCounts || {}));
-          localStorage.setItem(getUserStorageKey(STORAGE_KEYS.slowCounts, u.id), JSON.stringify(cleanOther.slowCounts || {}));
-          localStorage.setItem(getUserStorageKey(STORAGE_KEYS.history, u.id), JSON.stringify(cleanOther.fullHistory || []));
-          localStorage.setItem(getUserStorageKey(STORAGE_KEYS.unitProgress, u.id), JSON.stringify(cleanOther.unitProgress || {}));
-          if (Array.isArray(cleanOther.selectedBatches) && cleanOther.selectedBatches.length > 0) {
-            localStorage.setItem(getUserStorageKey(STORAGE_KEYS.batches, u.id), JSON.stringify(cleanOther.selectedBatches));
-          }
-          if (cleanOther.u05LegacyBackup) {
-            localStorage.setItem(getUserStorageKey(LOCAL_ARENA_KEYS.legacyBackup, u.id), JSON.stringify(cleanOther.u05LegacyBackup));
-          } else {
-            localStorage.removeItem(getUserStorageKey(LOCAL_ARENA_KEYS.legacyBackup, u.id));
-          }
-          localStorage.setItem(getUserStorageKey(STORAGE_KEYS.updatedAt, u.id), String(cleanOther.updatedAt || 0));
+        if (decision.action === 'pull' || decision.action === 'merge_push') {
+          writeUserSnapToStorage(u.id, decision.data || cleanOther);
         }
       });
 
@@ -473,39 +689,38 @@
         : { data: rawCloudData, migratedCount: 0 };
       const cloudData = cleanRes.data;
 
-      const decision = window.MathArena && window.MathArena.decideCloudSyncAction
-        ? window.MathArena.decideCloudSyncAction(state, cloudData)
-        : { action: cloudData ? 'pull' : 'noop', reason: 'fallback' };
+      const decision = (window.MathArena && typeof window.MathArena.mergeCloudUsersWithMistakeCore === 'function')
+        ? window.MathArena.mergeCloudUsersWithMistakeCore(state, cloudData, { userId, questionBank: QUESTION_BANK })
+        : (window.MathArena && window.MathArena.decideCloudSyncAction
+          ? window.MathArena.decideCloudSyncAction(state, cloudData)
+          : { action: cloudData ? 'pull' : 'noop', reason: 'fallback', data: cloudData });
 
-      if (decision.action === 'pull' && cloudData) {
-        state.errorBook = Array.isArray(cloudData.errorBook) ? cloudData.errorBook : [];
-        state.errorCounts = cloudData.errorCounts || {};
-        state.successCounts = cloudData.successCounts || {};
-        state.slowCounts = cloudData.slowCounts || {};
-        state.fullHistory = Array.isArray(cloudData.fullHistory) ? cloudData.fullHistory : [];
-        state.unitProgress = cloudData.unitProgress || {};
-        if (Array.isArray(cloudData.selectedBatches) && cloudData.selectedBatches.length > 0) {
-          state.selectedBatches = cloudData.selectedBatches;
-        }
-        if (cloudData.u05LegacyBackup) {
-          state.u05LegacyBackup = cloudData.u05LegacyBackup;
-        } else if (decision.reason === 'remote_reset') {
-          state.u05LegacyBackup = null;
-        }
-        if (window.MathArena && window.MathArena.migrateLegacyIdsInState) {
-          window.MathArena.migrateLegacyIdsInState(state, QUESTION_BANK);
-        }
-        saveState(true, cloudData.updatedAt || Date.now());
-        if (state.view === 'dashboard') renderDashboardView();
-        else if (state.view === 'arena') renderArenaView();
-        else if (state.view === 'error_book') renderErrorBookView();
-        else if (state.view === 'print') renderPrintSetupView();
-        const uObj = USERS.find(u => u.id === userId) || { name: userId };
+      const uObj = USERS.find(u => u.id === userId) || { name: userId };
+      if (decision.action === 'pull' && (decision.data || cloudData)) {
+        const pullData = decision.data || cloudData;
+        applyCloudDataToActiveState(pullData, decision.reason);
+        rerenderActiveViewIfNeeded();
         showToast(decision.reason === 'remote_reset'
           ? `🧹 【${uObj.name}】已在其他裝置重置，已同步歸零！`
           : `☁️ 已同步【${uObj.name}】的最新雲端進度！`);
+      } else if (decision.action === 'merge_push' && decision.data) {
+        applyCloudDataToActiveState(decision.data, decision.reason);
+        rerenderActiveViewIfNeeded();
+        if (!isLocalSnapEmpty(decision.data)) {
+          await putUserPayloadToCloud(base, userId, decision.data, { updatedAt: decision.updatedAt });
+        }
+        if (showFeedback) {
+          showToast(`☁️ 已雙向合併並同步【${uObj.name}】的錯題與雲端進度！`);
+        }
       } else if (decision.action === 'push') {
-        await pushToCloud(userId);
+        const pushSnap = decision.data || state;
+        if (!isLocalSnapEmpty(pushSnap)) {
+          if (decision.data) applyCloudDataToActiveState(decision.data, decision.reason);
+          await putUserPayloadToCloud(base, userId, pushSnap, {
+            updatedAt: decision.updatedAt != null ? decision.updatedAt : pushSnap.updatedAt,
+            resetAt: pushSnap.resetAt,
+          });
+        }
         if (showFeedback) {
           showToast(decision.reason === 'init_cloud' ? '☁️ 已將本機紀錄首次備份至雲端！' : '☁️ 本機進度較新，已推送更新至雲端！');
         }
@@ -574,6 +789,7 @@
     localStorage.setItem(getUserStorageKey(STORAGE_KEYS.updatedAt, userId), String(nowTs));
 
     if (state.currentUser === userId) {
+      state.mistakeState = {};
       state.errorBook = [];
       state.errorCounts = {};
       state.successCounts = {};
@@ -585,6 +801,7 @@
       state.arenaRounds = {};
       state.u05LegacyBackup = null;
       state.updatedAt = nowTs;
+      state.resetAt = nowTs;
       saveState(true, nowTs);
       if (state.view === 'dashboard') renderDashboardView();
       else if (state.view === 'arena') renderArenaView();
@@ -598,6 +815,7 @@
         const zeroState = {
           currentUser: userId,
           updatedAt: nowTs,
+          mistakeState: {},
           errorBook: [],
           errorCounts: {},
           successCounts: {},
@@ -2106,12 +2324,12 @@
 
         if (result === 'ok') {
           state.successCounts[q.id] = (state.successCounts[q.id] || 0) + 1;
-          state.errorBook = state.errorBook.filter(id => id !== q.id);
+          applyRemoveMistake(q.id);
         } else if (result === 'slow') {
           state.slowCounts[q.id] = (state.slowCounts[q.id] || 0) + 1;
         } else if (result === 'bad') {
           state.errorCounts[q.id] = (state.errorCounts[q.id] || 0) + 1;
-          if (!state.errorBook.includes(q.id)) state.errorBook.push(q.id);
+          applyAddMistake(q.id);
         }
       }
       state.sessionAnswers[existingIndex] = answerRecord;
@@ -2119,14 +2337,12 @@
       state.sessionAnswers.push(answerRecord);
       if (result === 'ok') {
         state.successCounts[q.id] = (state.successCounts[q.id] || 0) + 1;
-        state.errorBook = state.errorBook.filter(id => id !== q.id);
+        applyRemoveMistake(q.id);
       } else if (result === 'slow') {
         state.slowCounts[q.id] = (state.slowCounts[q.id] || 0) + 1;
       } else if (result === 'bad') {
         state.errorCounts[q.id] = (state.errorCounts[q.id] || 0) + 1;
-        if (!state.errorBook.includes(q.id)) {
-          state.errorBook.push(q.id);
-        }
+        applyAddMistake(q.id);
       }
     }
     saveState();
